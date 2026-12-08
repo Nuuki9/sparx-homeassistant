@@ -60,7 +60,7 @@ def connection_data(previous: dict, supplied: dict, time_zone: str, now: datetim
     if supplied.get(CONF_VALID_FROM):
         valid_from = dt_util.parse_datetime(supplied[CONF_VALID_FROM])
         if valid_from is None:
-            raise SparxError("Enter a valid original email date and time")
+            raise SparxError("Enter a valid original email date")
         if valid_from.tzinfo is None:
             valid_from = valid_from.replace(tzinfo=ZoneInfo(time_zone))
         valid_from = valid_from.astimezone(UTC)

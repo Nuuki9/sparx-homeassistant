@@ -8,7 +8,7 @@
         "data": {
           "browser_url": "Browserless / Playwright address",
           "portal_url": "Sparx parent email link",
-          "token_valid_from": "Original Sparx email date and time (optional)",
+          "token_valid_from": "Original Sparx email date (optional)",
           "update_interval": "Daytime sync interval (minutes)",
           "look_ahead_days": "Outstanding homework look-ahead (days)"
         }
@@ -19,7 +19,7 @@
         "data": {
           "browser_url": "Browserless / Playwright address",
           "portal_url": "Replacement Sparx parent link (optional)",
-          "token_valid_from": "Original Sparx email date and time (optional)",
+          "token_valid_from": "Original Sparx email date (optional)",
           "update_interval": "Daytime sync interval (minutes)",
           "look_ahead_days": "Outstanding homework look-ahead (days)"
         }
@@ -37,11 +37,11 @@
     "step": {
       "init": {
         "title": "Update Sparx connection",
-        "description": "Change the browser address or paste a replacement parent link. Leave the link blank to keep the saved one. Enter the original Sparx email date only if known. The sync interval applies from 15:00 to 20:00; polling is every two hours otherwise. The look-ahead applies only to outstanding totals and binary sensors, with overdue work always included.",
+        "description": "Change the browser address or paste a replacement parent link. Leave the link blank to keep the saved one. Enter the original Sparx email date only if known. The sync interval applies from 15:00 to 20:00; polling is every two hours otherwise. The look-ahead applies only to outstanding totals and binary sensors, with overdue work excluded from all outstanding trackers.",
         "data": {
           "browser_url": "Browserless / Playwright address",
           "portal_url": "Replacement Sparx parent link (optional)",
-          "token_valid_from": "Original Sparx email date and time (optional)",
+          "token_valid_from": "Original Sparx email date (optional)",
           "update_interval": "Daytime sync interval (minutes)",
           "look_ahead_days": "Outstanding homework look-ahead (days)"
         }

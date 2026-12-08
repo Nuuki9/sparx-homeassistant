@@ -116,8 +116,13 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         states = {state.name: state for state in self.hass.states.async_all("sensor")}
         homework = next(state for name, state in states.items() if name.endswith("Homework outstanding"))
         self.assertEqual(homework.state, "0")
-        self.assertEqual(homework.attributes["all_homework"][0]["reading_points"]["earned"], 450)
         self.assertEqual(homework.attributes["homework"], [])
+        self.assertNotIn("all_homework", homework.attributes)
+        reader = next(state for name, state in states.items() if name.endswith("Reader progress"))
+        self.assertEqual(reader.attributes["assignment"]["reading_points"]["earned"], 450)
+        due = next(state for name, state in states.items() if name.endswith("Reader due"))
+        self.assertNotIn(due.state, ("unknown", "unavailable"))
+        self.assertEqual(due.attributes["due_date"], "2026-12-10")
         self.assertNotIn("initial-token", str(homework.attributes))
 
     async def test_failed_poll_preserves_data_and_last_sync(self):
@@ -261,15 +266,22 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_original_date_sets_diagnostics(self):
         entry = await self.configure()
-        valid_from = dt_util.utcnow() - timedelta(days=3)
+        original_date = entry.runtime_data.today - timedelta(days=3)
         result = await self.hass.config_entries.options.async_init(entry.entry_id)
         result = await self.hass.config_entries.options.async_configure(
             result["flow_id"],
-            {"browser_url": "http://browser:3000", "token_valid_from": valid_from.isoformat()},
+            {"browser_url": "http://browser:3000", "token_valid_from": original_date.isoformat()},
         )
         self.assertEqual(result["type"], "create_entry")
-        self.assertAlmostEqual(entry.runtime_data.valid_for, 18, places=1)
-        self.assertEqual(entry.runtime_data.valid_from, valid_from)
+        await self.hass.async_block_till_done()
+        self.assertEqual(entry.runtime_data.valid_from.date(), original_date)
+        self.assertGreater(entry.runtime_data.valid_for, 17)
+        self.assertLessEqual(entry.runtime_data.valid_for, 18)
+        sensor = next(
+            state for state in self.hass.states.async_all("sensor") if state.name.endswith("Token valid from")
+        )
+        self.assertEqual(sensor.state, original_date.isoformat())
+        self.assertEqual(sensor.attributes["device_class"], "date")
 
     async def test_repair_opens_connection_form_and_does_not_clear_issue(self):
         from custom_components.sparx_parent.repairs import SparxConnectionRepairFlow
@@ -312,7 +324,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
                     "status": "outstanding",
                     "progress": 40,
                     "due_date": day.isoformat(),
-                    "due_at": day.isoformat() + "T18:00:00+00:00",
+                    "due_at": day.isoformat() + "T23:59:59+00:00",
                     "details": {"text": "Synthetic task details"},
                 }
             )
@@ -325,11 +337,11 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         maths_due = next(state for name, state in states.items() if name.endswith("Maths due"))
         self.assertEqual(total.state, "1")
         self.assertEqual(len(total.attributes["homework"]), 1)
-        self.assertEqual(len(total.attributes["all_homework"]), 3)
+        self.assertNotIn("all_homework", total.attributes)
         self.assertEqual(tomorrow.state, "1")
         self.assertNotIn(reader_due.state, ("unknown", "unavailable"))
         self.assertNotIn(maths_due.state, ("unknown", "unavailable"))
-        self.assertEqual(maths_due.attributes["homework"][0]["id"], "maths-example")
+        self.assertEqual(maths_due.attributes["assignment"]["id"], "maths-example")
         binary = {state.name: state for state in self.hass.states.async_all("binary_sensor")}
         reader_flag = next(
             state for name, state in binary.items() if name.endswith("Reader homework outstanding")
@@ -364,6 +376,117 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
             {event["summary"] for event in events},
             {"Sparx Maths homework", "Sparx Reader homework", "Sparx Science homework"},
         )
+
+    async def test_all_subject_entities_show_only_their_current_assignment(self):
+        entry = await self.configure()
+        today = entry.runtime_data.today
+        records = [
+            {
+                "id": product + "-example",
+                "product": product,
+                "status": "complete" if product != "science" else "outstanding",
+                "progress": 100 if product != "science" else 40,
+                "due_date": today.isoformat(),
+                "due_at": today.isoformat() + "T23:59:59+00:00",
+                "details": {
+                    "text": "Account details\nCurrent Homework\nDue: Tonight\nPrevious Homework\nOld tasks"
+                },
+                "tasks": {"text": f"Due: Tonight\nTask 1: {product} exercise"},
+            }
+            for product in ("maths", "reader", "science")
+        ]
+        entry.runtime_data.async_set_updated_data({**entry.runtime_data.data, "homework": records})
+        await self.hass.async_block_till_done()
+        states = self.hass.states.async_all("sensor") + self.hass.states.async_all("binary_sensor")
+        for label in ("Maths", "Reader", "Science"):
+            for suffix in ("progress", "due", "homework outstanding"):
+                with self.subTest(subject=label, entity=suffix):
+                    state = next(state for state in states if state.name.endswith(f"{label} {suffix}"))
+                    self.assertNotIn(state.state, ("unknown", "unavailable"))
+                    self.assertEqual(state.attributes["subject"], label)
+                    self.assertEqual(state.attributes["assignment"]["id"], label.lower() + "-example")
+                    self.assertNotIn("Account details", str(state.attributes))
+                    self.assertNotIn("Old tasks", str(state.attributes))
+        for state in states:
+            if state.name.endswith(
+                (
+                    "Homework outstanding",
+                    "Homework due today",
+                    "Homework due tomorrow",
+                    "Homework due this week",
+                )
+            ):
+                self.assertNotIn("all_homework", state.attributes)
+                self.assertNotIn("last_successful_sync", state.attributes)
+                for assignment in state.attributes["homework"]:
+                    self.assertEqual(assignment["subject"], "Science")
+                    self.assertEqual(
+                        set(assignment), {"subject", "due_date", "due_at", "progress", "assignment"}
+                    )
+
+    async def test_overdue_work_leaves_trackers_and_calendar_without_a_network_poll(self):
+        entry = await self.configure()
+        coordinator = entry.runtime_data
+        now = dt_util.utcnow()
+        deadline = now + timedelta(minutes=10)
+        coordinator.async_set_updated_data(
+            {
+                **coordinator.data,
+                "homework": [
+                    {
+                        "id": "maths-example",
+                        "product": "maths",
+                        "status": "outstanding",
+                        "progress": 40,
+                        "due_date": deadline.date().isoformat(),
+                        "due_at": deadline.isoformat(),
+                    }
+                ],
+            }
+        )
+        await self.hass.async_block_till_done()
+        from custom_components.sparx_parent.calendar import SparxHomeworkCalendar
+
+        calendar = SparxHomeworkCalendar(coordinator)
+        self.assertEqual(len(calendar.events), 1)
+        with patch(
+            "custom_components.sparx_parent.coordinator.dt_util.utcnow",
+            return_value=deadline + timedelta(seconds=1),
+        ):
+            coordinator._health_tick(deadline + timedelta(seconds=1))
+            await self.hass.async_block_till_done()
+            self.assertEqual(calendar.events, [])
+            for state in self.hass.states.async_all("sensor"):
+                if state.name.endswith(
+                    (
+                        "Homework outstanding",
+                        "Homework due today",
+                        "Homework due tomorrow",
+                        "Homework due this week",
+                    )
+                ):
+                    self.assertEqual(state.state, "0")
+                    self.assertEqual(state.attributes["homework"], [])
+            flag = self.hass.states.async_all("binary_sensor")[0]
+            self.assertEqual(flag.state, "off")
+            self.assertEqual(flag.attributes["assignment"]["status"], "overdue")
+            due = next(
+                state for state in self.hass.states.async_all("sensor") if state.name.endswith("Maths due")
+            )
+            self.assertNotIn(due.state, ("unknown", "unavailable"))
+            self.assertEqual(due.attributes["due_at"], deadline.isoformat())
+        self.assertEqual(coordinator.homework[0]["status"], "outstanding")
+
+    async def test_completed_assignment_with_only_a_due_date(self):
+        entry = await self.configure()
+        entry.runtime_data.data["homework"][0]["due_at"] = None
+        entry.runtime_data.async_update_listeners()
+        await self.hass.async_block_till_done()
+        due = next(
+            state for state in self.hass.states.async_all("sensor") if state.name.endswith("Reader due")
+        )
+        self.assertEqual(due.state, "2026-12-10")
+        self.assertEqual(due.attributes["device_class"], "date")
 
     async def test_preferences_remain_editable_while_offline_without_faking_a_sync(self):
         entry = await self.configure()

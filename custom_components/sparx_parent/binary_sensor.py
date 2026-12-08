@@ -12,7 +12,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
 class SparxOutstandingSensor(SparxEntity, BinarySensorEntity):
     _attr_icon = "mdi:clipboard-alert-outline"
-    _unrecorded_attributes = frozenset({"homework"})
+    _unrecorded_attributes = frozenset({"assignment"})
 
     def __init__(self, coordinator, product):
         super().__init__(coordinator, f"{product}_outstanding")
@@ -39,4 +39,7 @@ class SparxOutstandingSensor(SparxEntity, BinarySensorEntity):
 
     @property
     def extra_state_attributes(self):
-        return {"homework": self.records}
+        record = next(
+            (record for record in self.coordinator.homework if record["product"] == self.product), {}
+        )
+        return self.coordinator.assignment(record)

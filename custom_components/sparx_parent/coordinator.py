@@ -28,7 +28,7 @@ from .const import (
     DOMAIN,
     STALE_AFTER_HOURS,
 )
-from .homework import outstanding
+from .homework import assignment_summary, outstanding
 from .parsing import SparxError
 from .timing import days_remaining, next_poll_at
 
@@ -95,7 +95,10 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
 
     def outstanding(self, *, use_look_ahead: bool = False) -> list[dict]:
         days = int(self.entry.options.get(CONF_LOOK_AHEAD, DEFAULT_LOOK_AHEAD)) if use_look_ahead else None
-        return outstanding(self.homework, self.today, days)
+        return outstanding(self.homework, self.today, days, now=dt_util.utcnow())
+
+    def assignment(self, record: dict) -> dict:
+        return assignment_summary(record, self.today, dt_util.utcnow())
 
     @callback
     def async_options_updated(self) -> None:

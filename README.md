@@ -56,7 +56,10 @@ ChangeDetection.io installation. Both options can be overridden in the URL.
 
 Paste the full parent email link into the second field. Direct Sparx links and
 Postmark tracking links are accepted. The tracking wrapper is decoded locally.
-The original Sparx email date and time is optional. Leave it unset when unknown.
+The original Sparx email date is optional. Leave it unset when unknown. The form
+asks for a date only; a manually supplied date uses midnight in Home Assistant's
+configured timezone for the validity countdown. A timestamp extracted from an
+original email retains its precision internally.
 
 Use the integration's **Configure** cog to change the browser address or supply a
 replacement parent link later. A blank replacement link keeps the saved one.
@@ -67,8 +70,10 @@ the last successful sync timestamp. The **Reconfigure** menu uses the same field
 
 The sync interval defaults to **30 minutes** and controls the 15:00–20:00 window.
 The quieter period stays at two hours. **Outstanding homework look-ahead** defaults
-to **7 days**. A value of 0 includes today and overdue work; a value of 7 includes
-due dates up to seven days after today, inclusively, as well as overdue work.
+to **7 days**. A value of 0 includes today; a value of 7 includes due dates up to
+seven days after today, inclusively. Overdue work is excluded from outstanding
+trackers. When the exact due time is known, work becomes overdue after that time;
+otherwise it becomes overdue the day after its due date.
 
 ## Data exposed
 
@@ -76,38 +81,41 @@ One device is created for the child, with these entities:
 
 | Sensor | Data |
 | --- | --- |
-| Homework outstanding | Integer count within the look-ahead, including overdue items. `homework` contains the matching records. `all_homework` retains every collected record, including completed work. |
-| Maths / Reader / Science progress | The percentage shown on the parent overview. |
-| Maths / Reader / Science due | Earliest outstanding deadline as a timestamp. Attributes contain all outstanding records for that subject, without look-ahead filtering. Unknown when none is outstanding. |
-| Maths / Reader / Science homework outstanding | Binary sensors, on when that subject has outstanding work within the look-ahead, including overdue work. Attributes contain matching records. |
-| Homework due today / tomorrow / this week | Integer counts of all outstanding work due in the period, without look-ahead filtering. This week runs Monday through Sunday. Attributes contain matching records. |
-| Outstanding homework calendar | All-day events on the due dates of every outstanding item with a known due date, without look-ahead filtering. Completed homework is removed. The exact deadline is retained in each event description. |
+| Homework outstanding | Integer count within the look-ahead, excluding completed and overdue work. `homework` contains just the matching assignments. |
+| Maths / Reader / Science progress | The percentage shown on the parent overview. Attributes describe only the current assignment for that subject. |
+| Maths / Reader / Science due | Current assignment's deadline, including completed and overdue assignments. Uses a timestamp when the due time is known, otherwise a date. Unknown only when no deadline is available. Attributes describe that subject's current assignment. |
+| Maths / Reader / Science homework outstanding | Binary sensors, on when that subject has outstanding work within the look-ahead, excluding overdue work. Attributes describe that subject's current assignment even when the flag is off. |
+| Homework due today / tomorrow / this week | Integer counts of outstanding work due in the period, excluding overdue work and without look-ahead filtering. This week runs Monday through Sunday. `homework` contains just the matching assignments. |
+| Outstanding homework calendar | All-day events on the due dates of outstanding items with known dates, without look-ahead filtering. Completed and overdue homework is removed. The exact deadline is retained in each event description. |
 | Last successful sync | The last time the complete snapshot was retrieved successfully. |
-| Token valid from | Diagnostic timestamp from the original Sparx email or a date explicitly supplied by you. Unknown for manual links without a known original date. |
+| Token valid from | Diagnostic date from the original Sparx email or a date explicitly supplied by you, displayed in Home Assistant's timezone. Unknown for manual links without a known original date. |
 | Token valid for | Diagnostic countdown in days, assuming the documented 21-day lifetime. Unknown when the original date is unknown. |
 
 A **Sync now** button requests an immediate refresh. It remains available when the
 homework data is stale. The look-ahead affects only the outstanding integer and
-binary sensors. Due-date sensors, period counts and the calendar retain all
-outstanding work. Undated work remains in the unfiltered data, but cannot be
+binary sensors. Due-date sensors show the current assignment regardless of status;
+period counts and the calendar include all outstanding work that is not overdue.
+Undated work remains in the unfiltered data, but cannot be
 included in a dated window or placed on the calendar.
 
-The structured records preserve the subject summary, previous completion totals,
-the parent subject page text, accessible history labels, Reader book details and
-reading points, and the current assignment task page where available. Source text
-is retained because the three products expose different fields. The integration
-does not infer information the portal does not provide, such as task titles that
-are absent from the parent view.
+Each exposed assignment contains `subject`, `due_date`, `due_at`, `progress`, and
+an `assignment` object with its identifier, status and available work details.
+The work details include current task text for Maths/Science and `reading_points`
+for Reader. The four count sensors expose these as a `homework` list, limited to
+their counted assignments. Each subject's three entities expose the same fields
+for that subject only. Account totals, previous assignments, reading history and
+full page snapshots are omitted from these attributes.
 
-`source` is `sparx`, `product` is `maths`, `reader` or `science`, and `status` is
-`outstanding`, `complete` or `no_current_homework`. Reader percentage stays at the
-portal's 100% cap, while `reading_points` preserves earned points and target.
-Task details are currently preserved as page text and labels rather than a common
-per-task schema. Individual historical records are limited to what the portal
-renders; the previous completion fraction is not a full historical assignment list.
+The collected snapshot still preserves all source records internally, including
+completed and overdue work, subject-page text and previous completion totals.
+An incomplete assignment past its deadline is exposed with `assignment.status`
+of `overdue`, separately from `outstanding`. Reader percentage stays at the portal's
+100% cap, while `assignment.reading_points` preserves earned points and target.
+Task details remain text rather than a common per-task schema. The integration
+does not infer task titles or other information absent from the parent view.
 
 Deadlines use **Europe/London**, including daylight saving. Dates without a year
-use the nearest matching calendar date. Original deadline text remains available.
+use the nearest matching calendar date. Unknown due times remain unset in attributes.
 
 Polling follows Home Assistant's configured timezone:
 
@@ -160,7 +168,8 @@ integration uses it as `Token valid from`. Attached messages and common inline
 forwarded headers are supported. It does not use the forwarding parent's Date
 header. A replacement manual link resets validity to unknown unless an original
 date is supplied. Updating the browser alone preserves the known date. The optional
-`token_valid_from` action field can explicitly supply the original date and time.
+`token_valid_from` action field can explicitly supply the original date. Existing
+stored timestamps and timestamp inputs to the action remain supported.
 
 The portal link is an access credential. It is stored in Home Assistant's config
 entry storage and included in HA backups. It is omitted from sensor attributes and

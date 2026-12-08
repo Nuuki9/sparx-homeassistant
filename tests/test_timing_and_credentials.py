@@ -106,3 +106,22 @@ class TimingAndCredentialTests(unittest.TestCase):
             datetime(2026, 7, 2, tzinfo=UTC),
         )
         self.assertEqual(data["token_valid_from"], "2026-07-01T08:00:00+00:00")
+
+    def test_date_only_input_uses_local_midnight_including_dst(self):
+        previous = {"browser_url": "http://browser:3000", "portal_url": LINK}
+        data = connection_data(
+            previous,
+            {"token_valid_from": "2026-07-01"},
+            "Europe/London",
+            datetime(2026, 7, 2, tzinfo=UTC),
+        )
+        self.assertEqual(data["token_valid_from"], "2026-06-30T23:00:00+00:00")
+
+    def test_existing_timestamp_keeps_email_time_precision(self):
+        previous = {
+            "browser_url": "http://browser:3000",
+            "portal_url": LINK,
+            "token_valid_from": "2026-12-07T08:30:00+00:00",
+        }
+        data = connection_data(previous, {}, "Europe/London", datetime(2026, 12, 8, tzinfo=UTC))
+        self.assertEqual(data["token_valid_from"], previous["token_valid_from"])

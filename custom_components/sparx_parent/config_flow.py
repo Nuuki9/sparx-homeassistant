@@ -108,7 +108,7 @@ def connection_schema(entry):
             (
                 vol.Optional(CONF_PORTAL_URL) if entry else vol.Required(CONF_PORTAL_URL)
             ): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
-            vol.Optional(CONF_VALID_FROM): selector.DateTimeSelector(),
+            vol.Optional(CONF_VALID_FROM): selector.DateSelector(),
             vol.Required(
                 CONF_INTERVAL,
                 default=(entry.options.get(CONF_INTERVAL, DEFAULT_INTERVAL) if entry else DEFAULT_INTERVAL),
