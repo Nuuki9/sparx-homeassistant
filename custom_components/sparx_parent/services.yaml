@@ -1,0 +1,17 @@
+import_email:
+  name: Import parent email or link
+  description: Validate a replacement parent link and refresh the selected child's homework.
+  fields:
+    entry_id:
+      name: Sparx integration
+      required: true
+      selector:
+        config_entry:
+          integration: sparx_parent
+    message:
+      name: Parent email or link
+      description: A direct Sparx parent URL, a tracking URL, or the email body containing it.
+      required: true
+      selector:
+        text:
+          multiline: true

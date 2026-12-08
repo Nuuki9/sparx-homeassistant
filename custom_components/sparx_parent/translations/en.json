@@ -1,0 +1,17 @@
+{
+  "title": "Sparx Parent",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Sparx Parent",
+        "description": "Use your existing Browserless v1 service and a current link from a Sparx parent email.",
+        "data": {"browser_url": "Browserless v1 address", "portal_url": "Sparx parent email link"}
+      }
+    },
+    "error": {"cannot_connect": "Could not load the Sparx overview. Check the parent link, browser address and Browserless v1 launch options."},
+    "abort": {"already_configured": "This child's Sparx portal is already configured."}
+  },
+  "options": {
+    "step": {"init": {"title": "Update settings", "data": {"update_interval": "Update interval in minutes"}}}
+  }
+}

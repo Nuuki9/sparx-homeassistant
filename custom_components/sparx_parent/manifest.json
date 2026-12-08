@@ -1,0 +1,12 @@
+{
+  "domain": "sparx_parent",
+  "name": "Sparx Parent",
+  "codeowners": ["@Nuuki9"],
+  "config_flow": true,
+  "documentation": "https://github.com/Nuuki9/sparx-homeassistant",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/Nuuki9/sparx-homeassistant/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
