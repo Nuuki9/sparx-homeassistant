@@ -6,21 +6,30 @@ from datetime import datetime
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE
+from homeassistant.const import PERCENTAGE, UnitOfTime
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo, EntityCategory
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, PRODUCTS
+from .const import PRODUCTS
 from .coordinator import SparxCoordinator
+from .entity import SparxEntity
+from .homework import in_period
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
-    entities = [SparxHomeworkSensor(coordinator), SparxLastSyncSensor(coordinator)]
+    entities = [
+        SparxHomeworkSensor(coordinator),
+        SparxLastSyncSensor(coordinator),
+        SparxTokenDateSensor(coordinator),
+        SparxTokenDaysSensor(coordinator),
+        SparxHomeworkSensor(coordinator, "today"),
+        SparxHomeworkSensor(coordinator, "tomorrow"),
+        SparxHomeworkSensor(coordinator, "this_week"),
+    ]
     for product in PRODUCTS:
         entities.extend(
             [
@@ -31,40 +40,41 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class SparxEntity(CoordinatorEntity[SparxCoordinator], SensorEntity):
-    _attr_has_entity_name = True
-
-    def __init__(self, coordinator: SparxCoordinator, key: str) -> None:
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{coordinator.config_entry.entry_id}_{key}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.config_entry.unique_id)},
-            name=f"Sparx {coordinator.entry.data['child']}",
-            manufacturer="Sparx Learning",
-            model="Parent portal",
-        )
-
-
-class SparxHomeworkSensor(SparxEntity):
+class SparxHomeworkSensor(SparxEntity, SensorEntity):
     _attr_name = "Homework outstanding"
     _attr_icon = "mdi:book-open-page-variant"
     # The current data remains accessible to dashboards and automations. Large
     # page snapshots are kept out of recorder history and retained in our cache.
-    _unrecorded_attributes = frozenset({"homework"})
+    _unrecorded_attributes = frozenset({"homework", "all_homework"})
 
-    def __init__(self, coordinator: SparxCoordinator) -> None:
-        super().__init__(coordinator, "homework")
+    def __init__(self, coordinator: SparxCoordinator, period: str | None = None) -> None:
+        super().__init__(coordinator, "homework" if period is None else f"homework_due_{period}")
+        self.period = period
+        if period:
+            self._attr_name = f"Homework due {period.replace('_', ' ')}"
+
+    @property
+    def records(self) -> list[dict]:
+        if self.period is None:
+            return self.coordinator.outstanding(use_look_ahead=True)
+        return in_period(self.coordinator.outstanding(), self.period, self.coordinator.today)
 
     @property
     def native_value(self) -> int:
-        return sum(record.get("status") == "outstanding" for record in self.coordinator.data["homework"])
+        return len(self.records)
 
     @property
     def extra_state_attributes(self) -> dict:
-        return self.coordinator.data
+        attributes = {
+            "homework": self.records,
+            "last_successful_sync": self.coordinator.data["last_successful_sync"],
+        }
+        if self.period is None:
+            attributes["all_homework"] = self.coordinator.homework
+        return attributes
 
 
-class SparxLastSyncSensor(SparxEntity):
+class SparxLastSyncSensor(SparxEntity, SensorEntity):
     _attr_name = "Last successful sync"
     _attr_device_class = SensorDeviceClass.TIMESTAMP
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -81,7 +91,44 @@ class SparxLastSyncSensor(SparxEntity):
         return datetime.fromisoformat(self.coordinator.data["last_successful_sync"])
 
 
-class SparxProductSensor(SparxEntity):
+class SparxTokenDateSensor(SparxEntity, SensorEntity):
+    _attr_name = "Token valid from"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: SparxCoordinator) -> None:
+        super().__init__(coordinator, "token_valid_from")
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def native_value(self):
+        return self.coordinator.valid_from
+
+
+class SparxTokenDaysSensor(SparxEntity, SensorEntity):
+    _attr_name = "Token valid for"
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.DAYS
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: SparxCoordinator) -> None:
+        super().__init__(coordinator, "token_valid_for")
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def native_value(self):
+        return self.coordinator.valid_for
+
+
+class SparxProductSensor(SparxEntity, SensorEntity):
+    _unrecorded_attributes = frozenset({"homework", "details", "tasks", "summary_text"})
+
     def __init__(self, coordinator: SparxCoordinator, product: str, key: str) -> None:
         super().__init__(coordinator, f"{product}_{key}")
         self.product = product
@@ -95,9 +142,11 @@ class SparxProductSensor(SparxEntity):
 
     @property
     def record(self) -> dict:
-        return next(
-            (record for record in self.coordinator.data["homework"] if record["product"] == self.product), {}
-        )
+        return next((record for record in self.coordinator.homework if record["product"] == self.product), {})
+
+    @property
+    def outstanding_records(self) -> list[dict]:
+        return [record for record in self.coordinator.outstanding() if record["product"] == self.product]
 
     @property
     def available(self) -> bool:
@@ -105,5 +154,13 @@ class SparxProductSensor(SparxEntity):
 
     @property
     def native_value(self):
-        value = self.record.get(self.key)
+        record = self.record if self.key == "progress" else next(iter(self.outstanding_records), {})
+        value = record.get(self.key)
         return datetime.fromisoformat(value) if value and self.key == "due_at" else value
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        if self.key == "progress":
+            return self.record
+        records = self.outstanding_records
+        return {**next(iter(records), {}), "homework": records}

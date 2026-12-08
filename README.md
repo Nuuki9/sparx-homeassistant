@@ -56,17 +56,41 @@ ChangeDetection.io installation. Both options can be overridden in the URL.
 
 Paste the full parent email link into the second field. Direct Sparx links and
 Postmark tracking links are accepted. The tracking wrapper is decoded locally.
+The original Sparx email date and time is optional. Leave it unset when unknown.
+
+Use the integration's **Configure** cog to change the browser address or supply a
+replacement parent link later. A blank replacement link keeps the saved one.
+Connection changes are validated against the same child and school, including a
+complete homework sync, before replacing the working configuration. Polling,
+look-ahead and date-only changes remain editable while offline and do not change
+the last successful sync timestamp. The **Reconfigure** menu uses the same fields.
+
+The sync interval defaults to **30 minutes** and controls the 15:00–20:00 window.
+The quieter period stays at two hours. **Outstanding homework look-ahead** defaults
+to **7 days**. A value of 0 includes today and overdue work; a value of 7 includes
+due dates up to seven days after today, inclusively, as well as overdue work.
 
 ## Data exposed
 
-One device is created for the child, with these sensors:
+One device is created for the child, with these entities:
 
 | Sensor | Data |
 | --- | --- |
-| Homework outstanding | Number of incomplete product homeworks. Its `homework` attribute contains all current records. |
+| Homework outstanding | Integer count within the look-ahead, including overdue items. `homework` contains the matching records. `all_homework` retains every collected record, including completed work. |
 | Maths / Reader / Science progress | The percentage shown on the parent overview. |
-| Maths / Reader / Science due | Deadline as a timezone-aware timestamp when provided. |
+| Maths / Reader / Science due | Earliest outstanding deadline as a timestamp. Attributes contain all outstanding records for that subject, without look-ahead filtering. Unknown when none is outstanding. |
+| Maths / Reader / Science homework outstanding | Binary sensors, on when that subject has outstanding work within the look-ahead, including overdue work. Attributes contain matching records. |
+| Homework due today / tomorrow / this week | Integer counts of all outstanding work due in the period, without look-ahead filtering. This week runs Monday through Sunday. Attributes contain matching records. |
+| Outstanding homework calendar | All-day events on the due dates of every outstanding item with a known due date, without look-ahead filtering. Completed homework is removed. The exact deadline is retained in each event description. |
 | Last successful sync | The last time the complete snapshot was retrieved successfully. |
+| Token valid from | Diagnostic timestamp from the original Sparx email or a date explicitly supplied by you. Unknown for manual links without a known original date. |
+| Token valid for | Diagnostic countdown in days, assuming the documented 21-day lifetime. Unknown when the original date is unknown. |
+
+A **Sync now** button requests an immediate refresh. It remains available when the
+homework data is stale. The look-ahead affects only the outstanding integer and
+binary sensors. Due-date sensors, period counts and the calendar retain all
+outstanding work. Undated work remains in the unfiltered data, but cannot be
+included in a dated window or placed on the calendar.
 
 The structured records preserve the subject summary, previous completion totals,
 the parent subject page text, accessible history labels, Reader book details and
@@ -85,13 +109,29 @@ renders; the previous completion fraction is not a full historical assignment li
 Deadlines use **Europe/London**, including daylight saving. Dates without a year
 use the nearest matching calendar date. Original deadline text remains available.
 
-Updates run every 30 minutes by default, configurable from the integration's
-options. A failed subject read rejects the whole refresh, so a partial page cannot
-replace a complete snapshot. Data sensors become unavailable after a failed poll;
-the last-successful-sync sensor remains available. The last complete snapshot is
-cached locally across restarts. The first setup requires a successful refresh.
-On later restarts, the cached last-sync time remains available even if the portal
-cannot currently be reached, and the data sensors show unavailable until recovery.
+Polling follows Home Assistant's configured timezone:
+
+- From 15:00 to 20:00, at the configured interval (30 minutes by default).
+- Outside that window, at 20:00, 22:00, 00:00, 02:00, 04:00, 06:00, 08:00, 10:00,
+  12:00 and 14:00.
+- The faster window starts with a poll at 15:00. A manual refresh keeps the next
+  scheduled wall-clock slot. Interval slots are anchored at 15:00, with a switch
+  to the quiet schedule at 20:00. Initial setup and restarts also request a refresh.
+
+A failed subject read rejects the whole refresh, so a partial page cannot replace
+a complete snapshot. Existing homework values remain available for up to 24 hours
+after the last complete sync. After that they become unavailable. A local health
+clock checks freshness and updates the validity countdown every minute, even
+between network polls. The three diagnostics and Sync now remain available.
+
+After 24 hours without a successful sync, Home Assistant creates a **Repair**. It
+includes a link to the Sparx configuration page, and its **Fix** button opens the
+connection form. Opening or cancelling the form leaves the issue in place. A
+successful sync clears it automatically. Each child has a separate Repair.
+
+The last complete snapshot is cached across restarts. The first setup requires a
+successful refresh. On later restarts, cached data less than 24 hours old remains
+available during connection failures; older homework data is unavailable.
 
 Large homework attributes are excluded from recorder history. Their current value
 is available to templates and automations. The integration keeps the latest
@@ -114,6 +154,13 @@ The candidate must load every enabled subject successfully and identify the same
 school and child before it replaces the current link. A failed candidate preserves
 the working link. Once automatic email ingestion is connected, it can call this
 same import action.
+
+If the supplied message contains a recognised original Sparx Date header, the
+integration uses it as `Token valid from`. Attached messages and common inline
+forwarded headers are supported. It does not use the forwarding parent's Date
+header. A replacement manual link resets validity to unknown unless an original
+date is supplied. Updating the browser alone preserves the known date. The optional
+`token_valid_from` action field can explicitly supply the original date and time.
 
 The portal link is an access credential. It is stored in Home Assistant's config
 entry storage and included in HA backups. It is omitted from sensor attributes and
@@ -142,4 +189,6 @@ Assistant instance remain part of the first-release acceptance check.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Source code is MIT. See [LICENSE](LICENSE). The Sparx Learning logo is excluded
+from the code licence and remains the property of its rights holder. The icon was
+supplied by the user from [Brandfetch](https://brandfetch.com/sparxmaths.com?view=library&library=default&collection=logos&asset=idURYNBRjV).

@@ -5,13 +5,61 @@
       "user": {
         "title": "Connect to Sparx Parent",
         "description": "Use your existing Browserless v1 service and a current link from a Sparx parent email.",
-        "data": {"browser_url": "Browserless v1 address", "portal_url": "Sparx parent email link"}
+        "data": {
+          "browser_url": "Browserless / Playwright address",
+          "portal_url": "Sparx parent email link",
+          "token_valid_from": "Original Sparx email date and time (optional)",
+          "update_interval": "Daytime sync interval (minutes)",
+          "look_ahead_days": "Outstanding homework look-ahead (days)"
+        }
+      },
+      "reconfigure": {
+        "title": "Update Sparx connection",
+        "description": "Change the browser address or paste a replacement parent link. Leave the parent link blank to keep the saved one. Only enter the original Sparx email date if it is known; a new manual link without a date has unknown validity.",
+        "data": {
+          "browser_url": "Browserless / Playwright address",
+          "portal_url": "Replacement Sparx parent link (optional)",
+          "token_valid_from": "Original Sparx email date and time (optional)",
+          "update_interval": "Daytime sync interval (minutes)",
+          "look_ahead_days": "Outstanding homework look-ahead (days)"
+        }
       }
     },
-    "error": {"cannot_connect": "Could not load the Sparx overview. Check the parent link, browser address and Browserless v1 launch options."},
-    "abort": {"already_configured": "This child's Sparx portal is already configured."}
+    "error": {
+      "cannot_connect": "Could not validate the connection for this child. Check the parent link, browser address, Browserless v1 options and any original email date you supplied."
+    },
+    "abort": {
+      "already_configured": "This child's Sparx portal is already configured.",
+      "reconfigure_successful": "The Sparx configuration was updated."
+    }
   },
   "options": {
-    "step": {"init": {"title": "Update settings", "data": {"update_interval": "Update interval in minutes"}}}
+    "step": {
+      "init": {
+        "title": "Update Sparx connection",
+        "description": "Change the browser address or paste a replacement parent link. Leave the link blank to keep the saved one. Enter the original Sparx email date only if known. The sync interval applies from 15:00 to 20:00; polling is every two hours otherwise. The look-ahead applies only to outstanding totals and binary sensors, with overdue work always included.",
+        "data": {
+          "browser_url": "Browserless / Playwright address",
+          "portal_url": "Replacement Sparx parent link (optional)",
+          "token_valid_from": "Original Sparx email date and time (optional)",
+          "update_interval": "Daytime sync interval (minutes)",
+          "look_ahead_days": "Outstanding homework look-ahead (days)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not validate these settings for this child. The saved connection is unchanged. Check the browser address, replacement link and optional original email date."
+    }
+  },
+  "issues": {
+    "stale_data": {
+      "title": "Sparx homework for {name} has not synced for 24 hours",
+      "description": "A complete homework sync has not succeeded for at least 24 hours. The saved parent link may have expired, or the browser service may be unavailable.\n\nLast successful sync: {last_sync}.\n\n[Open Sparx configuration]({configuration_url}) to update the parent link or browser address. Homework sensors are unavailable until a successful sync. Diagnostics and Sync now remain available. This Repair clears automatically after recovery.",
+      "fix_flow": {
+        "abort": {
+          "configure": "Opening the Sparx connection settings."
+        }
+      }
+    }
   }
 }

@@ -3,15 +3,18 @@
 import tempfile
 import unittest
 from copy import deepcopy
+from datetime import date, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from homeassistant import loader
-from homeassistant.config_entries import SOURCE_USER, ConfigEntries
+from homeassistant.config_entries import SOURCE_RECONFIGURE, SOURCE_USER, ConfigEntries
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import area_registry, device_registry, entity_registry, frame
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.util import dt as dt_util
 
 from custom_components.sparx_parent.api import SparxClient
 from custom_components.sparx_parent.const import DOMAIN
@@ -26,6 +29,10 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
             root / "custom_components", target_is_directory=True
         )
         self.hass = HomeAssistant(self.temp.name)
+        # Exercise the real calendar platform and services without opening an
+        # HTTP listener in unit tests. HTTP transport is outside this integration.
+        self.hass.http = Mock()
+        self.hass.config.components.add("http")
         self.hass.config_entries = ConfigEntries(self.hass, {})
         await self.hass.config_entries.async_initialize()
         loader.async_setup(self.hass)
@@ -34,12 +41,12 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         await area_registry.async_load(self.hass)
         await device_registry.async_load(self.hass)
         await entity_registry.async_load(self.hass)
-        self.fail = False
+        self.read_should_fail = False
         self.read_calls = []
 
         async def read(client, url, mode):
             self.read_calls.append(mode)
-            if self.fail or parse_qs(urlsplit(url).query).get("token") == ["invalid-token"]:
+            if self.read_should_fail or parse_qs(urlsplit(url).query).get("token") == ["invalid-token"]:
                 raise SparxError("Synthetic failed read")
             query = urlsplit(url).query
             if mode == "overview":
@@ -71,6 +78,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
             patch(
                 "custom_components.sparx_parent.coordinator.async_get_clientsession", return_value=object()
             ),
+            patch("custom_components.sparx_parent.connection.async_get_clientsession", return_value=object()),
         ]
         for session in self.sessions:
             session.start()
@@ -99,6 +107,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["type"], "create_entry", result)
         await self.hass.async_block_till_done()
+        self.assertEqual(len(self.hass.states.async_all("calendar")), 1)
         return result["result"]
 
     async def test_setup_and_data_entities(self):
@@ -107,13 +116,14 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         states = {state.name: state for state in self.hass.states.async_all("sensor")}
         homework = next(state for name, state in states.items() if name.endswith("Homework outstanding"))
         self.assertEqual(homework.state, "0")
-        self.assertEqual(homework.attributes["homework"][0]["reading_points"]["earned"], 450)
+        self.assertEqual(homework.attributes["all_homework"][0]["reading_points"]["earned"], 450)
+        self.assertEqual(homework.attributes["homework"], [])
         self.assertNotIn("initial-token", str(homework.attributes))
 
     async def test_failed_poll_preserves_data_and_last_sync(self):
         entry = await self.configure()
         previous = deepcopy(entry.runtime_data.data)
-        self.fail = True
+        self.read_should_fail = True
         await entry.runtime_data.async_refresh()
         await self.hass.async_block_till_done()
         self.assertFalse(entry.runtime_data.last_update_success)
@@ -122,7 +132,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         sync = next(state for name, state in states.items() if name.endswith("Last successful sync"))
         homework = next(state for name, state in states.items() if name.endswith("Homework outstanding"))
         self.assertNotEqual(sync.state, "unavailable")
-        self.assertEqual(homework.state, "unavailable")
+        self.assertEqual(homework.state, "0")
 
     async def test_failed_import_keeps_working_link(self):
         entry = await self.configure()
@@ -148,25 +158,227 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parse_qs(urlsplit(entry.data["portal_url"]).query)["token"], ["replacement-token"])
         self.assertIs(entry.runtime_data, original_coordinator)
 
-    async def test_options_reload_poll_interval(self):
+    async def test_options_change_connection_and_link(self):
         entry = await self.configure()
+        coordinator = entry.runtime_data
         result = await self.hass.config_entries.options.async_init(entry.entry_id)
         self.assertEqual(result["type"], "form")
         result = await self.hass.config_entries.options.async_configure(
-            result["flow_id"], {"update_interval": 45}
+            result["flow_id"],
+            {"browser_url": "ws://replacement-browser:3000", "portal_url": self.link("replacement-token")},
         )
         self.assertEqual(result["type"], "create_entry")
         await self.hass.async_block_till_done()
-        self.assertEqual(entry.runtime_data.update_interval.total_seconds(), 45 * 60)
+        self.assertEqual(entry.data["browser_url"], "ws://replacement-browser:3000")
+        self.assertEqual(parse_qs(urlsplit(entry.data["portal_url"]).query)["token"], ["replacement-token"])
+        self.assertIs(entry.runtime_data, coordinator)
+        self.assertIn("replacement-browser", coordinator.client.endpoint)
 
     async def test_offline_reload_retains_last_sync(self):
         entry = await self.configure()
         previous_sync = entry.runtime_data.data["last_successful_sync"]
-        self.fail = True
+        self.read_should_fail = True
         self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))
         await self.hass.async_block_till_done()
         self.assertFalse(entry.runtime_data.last_update_success)
         self.assertEqual(entry.runtime_data.data["last_successful_sync"], previous_sync)
+
+    async def test_blank_link_in_options_keeps_existing_credentials(self):
+        entry = await self.configure()
+        result = await self.hass.config_entries.options.async_init(entry.entry_id)
+        result = await self.hass.config_entries.options.async_configure(
+            result["flow_id"], {"browser_url": "http://other-browser:3000", "portal_url": ""}
+        )
+        self.assertEqual(result["type"], "create_entry")
+        self.assertEqual(parse_qs(urlsplit(entry.data["portal_url"]).query)["token"], ["initial-token"])
+
+    async def test_failed_settings_change_preserves_working_configuration(self):
+        entry = await self.configure()
+        previous = dict(entry.data)
+        result = await self.hass.config_entries.options.async_init(entry.entry_id)
+        result = await self.hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {"browser_url": "http://other-browser:3000", "portal_url": self.link("invalid-token")},
+        )
+        self.assertEqual(result["type"], "form")
+        self.assertEqual(result["errors"], {"base": "cannot_connect"})
+        self.assertEqual(dict(entry.data), previous)
+
+    async def test_reconfigure_replaces_link(self):
+        entry = await self.configure()
+        result = await self.hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+        )
+        result = await self.hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {"browser_url": "http://browser:3000", "portal_url": self.link("replacement-token")},
+        )
+        self.assertEqual(result["type"], "abort")
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        self.assertEqual(parse_qs(urlsplit(entry.data["portal_url"]).query)["token"], ["replacement-token"])
+
+    async def test_stale_clock_marks_homework_unavailable_and_creates_repair(self):
+        entry = await self.configure()
+        entry.runtime_data.data["last_successful_sync"] = (dt_util.utcnow() - timedelta(hours=25)).isoformat()
+        entry.runtime_data._health_tick(dt_util.utcnow())
+        await self.hass.async_block_till_done()
+        states = {state.name: state for state in self.hass.states.async_all("sensor")}
+        homework = next(state for name, state in states.items() if name.endswith("Homework outstanding"))
+        sync = next(state for name, state in states.items() if name.endswith("Last successful sync"))
+        self.assertEqual(homework.state, "unavailable")
+        self.assertNotEqual(sync.state, "unavailable")
+        for name, state in states.items():
+            if "Token valid" not in name and not name.endswith("Last successful sync"):
+                self.assertEqual(state.state, "unavailable")
+        for domain in ("binary_sensor", "calendar"):
+            self.assertTrue(all(state.state == "unavailable" for state in self.hass.states.async_all(domain)))
+        for name, state in states.items():
+            if "Token valid" in name:
+                self.assertEqual(state.state, "unknown")
+        issue = ir.async_get(self.hass).async_get_issue(DOMAIN, entry.runtime_data.issue_id)
+        self.assertIsNotNone(issue)
+        self.assertIn(
+            "/config/integrations/integration/sparx_parent",
+            issue.translation_placeholders["configuration_url"],
+        )
+        self.assertEqual(
+            len([state for state in self.hass.states.async_all("button") if state.state != "unavailable"]), 1
+        )
+        await entry.runtime_data.async_refresh()
+        self.assertIsNone(ir.async_get(self.hass).async_get_issue(DOMAIN, entry.runtime_data.issue_id))
+
+    async def test_sync_now_button_fetches_data(self):
+        entry = await self.configure()
+        entry.runtime_data.data["last_successful_sync"] = (dt_util.utcnow() - timedelta(hours=25)).isoformat()
+        entry.runtime_data._health_tick(dt_util.utcnow())
+        await self.hass.async_block_till_done()
+        calls = len(self.read_calls)
+        button = self.hass.states.async_all("button")[0]
+        await self.hass.services.async_call("button", "press", {"entity_id": button.entity_id}, blocking=True)
+        await self.hass.async_block_till_done()
+        self.assertGreater(len(self.read_calls), calls)
+        self.assertTrue(entry.runtime_data.is_fresh)
+
+    async def test_explicit_original_date_sets_diagnostics(self):
+        entry = await self.configure()
+        valid_from = dt_util.utcnow() - timedelta(days=3)
+        result = await self.hass.config_entries.options.async_init(entry.entry_id)
+        result = await self.hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {"browser_url": "http://browser:3000", "token_valid_from": valid_from.isoformat()},
+        )
+        self.assertEqual(result["type"], "create_entry")
+        self.assertAlmostEqual(entry.runtime_data.valid_for, 18, places=1)
+        self.assertEqual(entry.runtime_data.valid_from, valid_from)
+
+    async def test_repair_opens_connection_form_and_does_not_clear_issue(self):
+        from custom_components.sparx_parent.repairs import SparxConnectionRepairFlow
+
+        entry = await self.configure()
+        entry.runtime_data.data["last_successful_sync"] = (dt_util.utcnow() - timedelta(hours=25)).isoformat()
+        entry.runtime_data._health_tick(dt_util.utcnow())
+        flow = SparxConnectionRepairFlow()
+        flow.hass = self.hass
+        flow.data = {"entry_id": entry.entry_id}
+        result = await flow.async_step_init()
+        self.assertEqual(result["type"], "abort")
+        self.assertIn("next_flow", result)
+        self.assertIsNotNone(ir.async_get(self.hass).async_get_issue(DOMAIN, entry.runtime_data.issue_id))
+
+    async def test_existing_version_one_entry_is_migrated(self):
+        entry = await self.configure()
+        unique_id = entry.unique_id
+        self.hass.config_entries.async_update_entry(entry, version=1, options={"update_interval": 10})
+        self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))
+        await self.hass.async_block_till_done()
+        self.assertEqual(entry.version, 2)
+        self.assertEqual(entry.options["update_interval"], 10)
+        self.assertIsNone(entry.data["token_valid_from"])
+        self.assertEqual(entry.unique_id, unique_id)
+
+    async def test_look_ahead_filters_only_total_and_binary_sensors(self):
+        entry = await self.configure()
+        self.hass.config_entries.async_update_entry(
+            entry, options={"update_interval": 30, "look_ahead_days": 0}
+        )
+        today = entry.runtime_data.today
+        records = []
+        for product, offset in (("maths", 9), ("reader", 1), ("science", 0)):
+            day = today + timedelta(days=offset)
+            records.append(
+                {
+                    "id": product + "-example",
+                    "product": product,
+                    "status": "outstanding",
+                    "progress": 40,
+                    "due_date": day.isoformat(),
+                    "due_at": day.isoformat() + "T18:00:00+00:00",
+                    "details": {"text": "Synthetic task details"},
+                }
+            )
+        entry.runtime_data.async_set_updated_data({**entry.runtime_data.data, "homework": records})
+        await self.hass.async_block_till_done()
+        states = {state.name: state for state in self.hass.states.async_all("sensor")}
+        total = next(state for name, state in states.items() if name.endswith("Homework outstanding"))
+        tomorrow = next(state for name, state in states.items() if name.endswith("Homework due tomorrow"))
+        reader_due = next(state for name, state in states.items() if name.endswith("Reader due"))
+        maths_due = next(state for name, state in states.items() if name.endswith("Maths due"))
+        self.assertEqual(total.state, "1")
+        self.assertEqual(len(total.attributes["homework"]), 1)
+        self.assertEqual(len(total.attributes["all_homework"]), 3)
+        self.assertEqual(tomorrow.state, "1")
+        self.assertNotIn(reader_due.state, ("unknown", "unavailable"))
+        self.assertNotIn(maths_due.state, ("unknown", "unavailable"))
+        self.assertEqual(maths_due.attributes["homework"][0]["id"], "maths-example")
+        binary = {state.name: state for state in self.hass.states.async_all("binary_sensor")}
+        reader_flag = next(
+            state for name, state in binary.items() if name.endswith("Reader homework outstanding")
+        )
+        science_flag = next(
+            state for name, state in binary.items() if name.endswith("Science homework outstanding")
+        )
+        self.assertEqual(reader_flag.state, "off")
+        self.assertEqual(science_flag.state, "on")
+        calendar = self.hass.states.async_all("calendar")[0]
+        start = dt_util.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        response = await self.hass.services.async_call(
+            "calendar",
+            "get_events",
+            {
+                "entity_id": calendar.entity_id,
+                "start_date_time": start.isoformat(),
+                "end_date_time": (start + timedelta(days=15)).isoformat(),
+            },
+            blocking=True,
+            return_response=True,
+        )
+        events = response[calendar.entity_id]["events"]
+        self.assertEqual(len(events), 3)
+        self.assertTrue(
+            all(
+                date.fromisoformat(event["end"]) - date.fromisoformat(event["start"]) == timedelta(days=1)
+                for event in events
+            )
+        )
+        self.assertEqual(
+            {event["summary"] for event in events},
+            {"Sparx Maths homework", "Sparx Reader homework", "Sparx Science homework"},
+        )
+
+    async def test_preferences_remain_editable_while_offline_without_faking_a_sync(self):
+        entry = await self.configure()
+        old_sync = entry.runtime_data.data["last_successful_sync"]
+        self.read_should_fail = True
+        result = await self.hass.config_entries.options.async_init(entry.entry_id)
+        result = await self.hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {"browser_url": "http://browser:3000", "update_interval": 45, "look_ahead_days": 2},
+        )
+        self.assertEqual(result["type"], "create_entry")
+        await self.hass.async_block_till_done()
+        self.assertEqual(entry.options["look_ahead_days"], 2)
+        self.assertEqual(entry.options["update_interval"], 45)
+        self.assertEqual(entry.runtime_data.data["last_successful_sync"], old_sync)
 
 
 if __name__ == "__main__":
