@@ -49,8 +49,6 @@ class SparxClient:
 
         async def collect(record: dict) -> dict:
             subject_url = self._validated_subject_url(record.pop("subject_url"), url)
-            if record.get("progress") is None:
-                return {**record, "source": "sparx", "status": "no_current_homework"}
             detail = await self._read(subject_url, record["product"])
             assignment_url = detail.pop("assignment_url", None)
             tasks = None

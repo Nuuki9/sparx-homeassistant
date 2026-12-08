@@ -30,6 +30,7 @@ from .const import (
 )
 from .homework import assignment_summary, outstanding
 from .parsing import SparxError
+from .recognition import merge_star_history, star_streak
 from .timing import days_remaining, next_poll_at
 
 _LOGGER = logging.getLogger(__name__)
@@ -100,6 +101,10 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
     def assignment(self, record: dict) -> dict:
         return assignment_summary(record, self.today, dt_util.utcnow())
 
+    @property
+    def reader_star_streak(self) -> dict:
+        return star_streak((self.data or {}).get("reader_star_history", {}), dt_util.utcnow())
+
     @callback
     def async_options_updated(self) -> None:
         self._set_next_interval()
@@ -154,6 +159,7 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
                 self._check_health()
                 raise UpdateFailed(str(err)) from None
             else:
+                snapshot = merge_star_history(snapshot, self.data)
                 await self.store.async_save(snapshot)
                 self._check_health(snapshot)
                 return snapshot
@@ -181,6 +187,7 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
             self.client = client
             self.hass.config_entries.async_update_entry(self.entry, data=data)
             self._set_next_interval()
+            snapshot = merge_star_history(snapshot, self.data)
             self.async_set_updated_data(snapshot)
             self._check_health(snapshot)
             await self.store.async_save(snapshot)

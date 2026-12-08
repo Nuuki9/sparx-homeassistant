@@ -7,7 +7,12 @@ from .entity import SparxEntity
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
-    async_add_entities([SparxOutstandingSensor(entry.runtime_data, product) for product in PRODUCTS])
+    async_add_entities(
+        [
+            *[SparxOutstandingSensor(entry.runtime_data, product) for product in PRODUCTS],
+            SparxGoldReaderSensor(entry.runtime_data),
+        ]
+    )
 
 
 class SparxOutstandingSensor(SparxEntity, BinarySensorEntity):
@@ -43,3 +48,27 @@ class SparxOutstandingSensor(SparxEntity, BinarySensorEntity):
             (record for record in self.coordinator.homework if record["product"] == self.product), {}
         )
         return self.coordinator.assignment(record)
+
+
+class SparxGoldReaderSensor(SparxEntity, BinarySensorEntity):
+    _attr_name = "Reader - Gold Reader"
+    _attr_icon = "mdi:medal"
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "reader_gold_reader")
+
+    @property
+    def available(self):
+        return super().available and any(
+            record["product"] == "reader" for record in self.coordinator.homework
+        )
+
+    @property
+    def is_on(self):
+        return next(
+            (r.get("gold_reader") for r in self.coordinator.homework if r["product"] == "reader"), None
+        )
+
+    @property
+    def extra_state_attributes(self):
+        return {"subject": "Reader"}

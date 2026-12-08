@@ -11,6 +11,8 @@ from html import unescape
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
+from .recognition import star_observations, subject_metrics
+
 
 class SparxError(Exception):
     """A safe, credential-free error message for the UI."""
@@ -148,10 +150,16 @@ def enrich_record(record: dict, detail: dict, tasks: dict | None, now: datetime)
     """Keep all collected parent-page fields alongside common homework fields."""
     text = detail["text"]
     result = dict(record)
-    result.update(due_fields(text, record["summary_text"], now))
+    result.update(due_fields(text if record["progress"] is not None else "", record["summary_text"], now))
     result.update(
         source="sparx",
-        status="complete" if record["progress"] >= 100 else "outstanding",
+        status=(
+            "no_current_homework"
+            if record["progress"] is None
+            else "complete"
+            if record["progress"] >= 100
+            else "outstanding"
+        ),
         assignment_id=detail.get("assignment_id"),
         previous_completion=previous_completion(record["summary_text"]),
         details={key: value for key, value in detail.items() if key != "assignment_url"},
@@ -161,9 +169,17 @@ def enrich_record(record: dict, detail: dict, tasks: dict | None, now: datetime)
         record["product"], detail.get("assignment_id") or result["due_date"] or "current"
     )
     points = re.search(r"Completion:\s*([\d,]+)\s*/\s*([\d,]+)\s*SRP", text)
-    if points:
+    if points and record["progress"] is not None:
         result["reading_points"] = {
             "earned": int(points[1].replace(",", "")),
             "target": int(points[2].replace(",", "")),
         }
+        if record["product"] == "reader" and result["reading_points"]["target"] > 0:
+            result["progress"] = round(
+                result["reading_points"]["earned"] / result["reading_points"]["target"] * 100, 1
+            )
+            result["status"] = "complete" if result["progress"] >= 100 else "outstanding"
+    result.update(subject_metrics(record["product"], detail))
+    if record["product"] == "reader":
+        result["stars"] = star_observations(result, now)
     return result

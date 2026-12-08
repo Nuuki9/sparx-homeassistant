@@ -62,9 +62,15 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 }
             return {
-                "text": "Due date: 10 Dec 2026\nCompletion: 450 / 200 SRP",
-                "labels": [],
+                "text": "Total SRP: 12,345\nGold Reader\nDue date: 10 Dec 2026\nCompletion: 450 / 200 SRP",
+                "labels": ["Completed and starred with 250 extra SRP", "3 December - Completed"],
                 "books": [],
+                "current_book": {
+                    "title": "Example Book",
+                    "author": "Example Author",
+                    "description": "An example summary.",
+                    "progress": 35,
+                },
                 "assignment_id": None,
                 "assignment_url": None,
             }
@@ -502,6 +508,94 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.options["look_ahead_days"], 2)
         self.assertEqual(entry.options["update_interval"], 45)
         self.assertEqual(entry.runtime_data.data["last_successful_sync"], old_sync)
+
+    async def test_achievement_and_reading_entities(self):
+        entry = await self.configure()
+        records = entry.runtime_data.homework + [
+            {"product": "maths", "xp_level": 7, "total_xp": 12345},
+            {"product": "science", "xp_level": 2, "total_xp": 2100},
+        ]
+        entry.runtime_data.async_set_updated_data({**entry.runtime_data.data, "homework": records})
+        await self.hass.async_block_till_done()
+        sensors = self.hass.states.async_all("sensor")
+
+        def sensor(suffix):
+            return next(state for state in sensors if state.name.endswith(suffix))
+
+        for suffix, expected in {
+            "Maths - XP Level": "7",
+            "Maths - Total XP": "12345",
+            "Science - XP Level": "2",
+            "Science - Total XP": "2100",
+            "Reader - Total SRP": "12345",
+            "Reader - Current Book": "Example Book",
+            "Reader - Current Book progress": "35",
+            "Reader - Star Streak": "1",
+            "Reader progress": "225.0",
+        }.items():
+            with self.subTest(entity=suffix):
+                self.assertEqual(sensor(suffix).state, expected)
+        self.assertEqual(sensor("Reader - Current Book").attributes["author"], "Example Author")
+        self.assertEqual(sensor("Reader - Current Book").attributes["description"], "An example summary.")
+        self.assertEqual(sensor("Maths - Total XP").attributes["state_class"], "total_increasing")
+        self.assertEqual(sensor("Reader progress").attributes["state_class"], "measurement")
+        self.assertNotIn("assignment", sensor("Reader - Total SRP").attributes)
+        gold = next(
+            state
+            for state in self.hass.states.async_all("binary_sensor")
+            if state.name.endswith("Reader - Gold Reader")
+        )
+        self.assertEqual(gold.state, "on")
+
+    async def test_star_history_survives_reload_and_link_replacement(self):
+        entry = await self.configure()
+        entry.runtime_data.data["reader_star_history"]["2026-10-01"] = {"starred": True, "final": True}
+        await entry.runtime_data.store.async_save(entry.runtime_data.data)
+        self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))
+        await self.hass.async_block_till_done()
+        self.assertIn("2026-10-01", entry.runtime_data.data["reader_star_history"])
+        await entry.runtime_data.async_import_email(self.link("replacement-token"))
+        self.assertIn("2026-10-01", entry.runtime_data.data["reader_star_history"])
+
+    async def test_no_homework_still_collects_reader_achievements(self):
+        entry = await self.configure()
+
+        async def read(client, url, mode):
+            if mode == "overview":
+                return {
+                    "child": "Example Student",
+                    "records": [
+                        {
+                            "product": "reader",
+                            "progress": None,
+                            "summary_text": "No current homework",
+                            "subject_url": "https://parent.sparx-learning.com/v1/reader?"
+                            + urlsplit(url).query,
+                        }
+                    ],
+                }
+            return {"text": "Total SRP: 15,000\nGold Reader\nNo current homework", "labels": []}
+
+        with patch.object(SparxClient, "_read", read):
+            await entry.runtime_data.async_refresh()
+        await self.hass.async_block_till_done()
+        record = entry.runtime_data.homework[0]
+        self.assertEqual(record["status"], "no_current_homework")
+        self.assertEqual(record["total_srp"], 15000)
+        self.assertIsNone(record["due_date"])
+        self.assertIsNone(record["due_at"])
+        total = next(
+            state
+            for state in self.hass.states.async_all("sensor")
+            if state.name.endswith("Reader - Total SRP")
+        )
+        self.assertEqual(total.state, "15000")
+        book = next(
+            state
+            for state in self.hass.states.async_all("sensor")
+            if state.name.endswith("Reader - Current Book")
+        )
+        self.assertEqual(book.state, "unknown")
 
 
 if __name__ == "__main__":

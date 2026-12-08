@@ -82,7 +82,7 @@ One device is created for the child, with these entities:
 | Sensor | Data |
 | --- | --- |
 | Homework outstanding | Integer count within the look-ahead, excluding completed and overdue work. `homework` contains just the matching assignments. |
-| Maths / Reader / Science progress | The percentage shown on the parent overview. Attributes describe only the current assignment for that subject. |
+| Maths / Reader / Science progress | Maths and Science use the percentage on the parent overview. Reader uses earned SRP divided by assigned SRP and can exceed 100%. Attributes describe only the current assignment for that subject. |
 | Maths / Reader / Science due | Current assignment's deadline, including completed and overdue assignments. Uses a timestamp when the due time is known, otherwise a date. Unknown only when no deadline is available. Attributes describe that subject's current assignment. |
 | Maths / Reader / Science homework outstanding | Binary sensors, on when that subject has outstanding work within the look-ahead, excluding overdue work. Attributes describe that subject's current assignment even when the flag is off. |
 | Homework due today / tomorrow / this week | Integer counts of outstanding work due in the period, excluding overdue work and without look-ahead filtering. This week runs Monday through Sunday. `homework` contains just the matching assignments. |
@@ -90,6 +90,13 @@ One device is created for the child, with these entities:
 | Last successful sync | The last time the complete snapshot was retrieved successfully. |
 | Token valid from | Diagnostic date from the original Sparx email or a date explicitly supplied by you, displayed in Home Assistant's timezone. Unknown for manual links without a known original date. |
 | Token valid for | Diagnostic countdown in days, assuming the documented 21-day lifetime. Unknown when the original date is unknown. |
+| Maths / Science - XP Level | The subject's current XP level. |
+| Maths / Science - Total XP | The subject's cumulative XP, with long-term statistics enabled. |
+| Reader - Total SRP | Cumulative Sparx Reading Points, with long-term statistics enabled. |
+| Reader - Gold Reader | Binary sensor based on the portal's actual Gold Reader status banner, independently of homework stars. |
+| Reader - Star Streak | Consecutive starred assignments, seeded from the visible history and retained across refreshes, restarts and replacement links. |
+| Reader - Current Book | The first, most recently read book shown by the portal. Title as the state; author and description as attributes. If the latest book is finished, it remains shown until another book appears first. |
+| Reader - Current Book progress | That book's completion percentage, separate from weekly SRP homework progress. |
 
 A **Sync now** button requests an immediate refresh. It remains available when the
 homework data is stale. The look-ahead affects only the outstanding integer and
@@ -109,10 +116,39 @@ full page snapshots are omitted from these attributes.
 The collected snapshot still preserves all source records internally, including
 completed and overdue work, subject-page text and previous completion totals.
 An incomplete assignment past its deadline is exposed with `assignment.status`
-of `overdue`, separately from `outstanding`. Reader percentage stays at the portal's
-100% cap, while `assignment.reading_points` preserves earned points and target.
+of `overdue`, separately from `outstanding`. Reader progress is calculated from
+earned versus assigned SRP (for example, 450 / 200 = 225%), while
+`assignment.reading_points` preserves both values. A zero SRP target has no defined
+percentage, so the integration keeps the portal's percentage in that case.
 Task details remain text rather than a common per-task schema. The integration
 does not infer task titles or other information absent from the parent view.
+
+Achievement sensors remain available even when no homework is currently assigned,
+subject to the same 24-hour freshness rule as other subject data. Missing metrics
+and books appear as unknown. The current book description is collected from its
+read-only summary dialog; if that optional dialog cannot be read, the description
+is unknown while other data continues to sync.
+
+### Reader recognition
+
+Gold Reader status and homework stars are different measures. The integration
+reads Gold Reader directly from the portal rather than guessing from stars. See
+[Sparx's explanation](https://support.sparxreader.com/en/articles/801803-gold-reader-status).
+
+Star Streak counts consecutive **assignments**, rather than calendar weeks, so a
+holiday with no homework does not itself break a streak. An awarded current star
+counts immediately. A current assignment without a star remains pending until its
+deadline; it does not break the previous streak while there is time to earn one.
+An unstarred assignment after its deadline breaks the streak.
+
+The portal currently exposes the last five assignments plus the current one.
+If every visible assignment is starred, the streak may have begun earlier: the
+sensor's `at_least` attribute is true, indicating a confirmed minimum. The `since`
+attribute is the oldest counted assignment's due date, and `pending_due_date`
+identifies an active unstarred assignment where applicable. Stored results allow
+streaks to grow beyond the visible history without counting repeat polls as new
+assignments. Unknown results or a gap beyond the visible history stop the count at
+what can be confirmed. A fresh installation cannot recover earlier invisible stars.
 
 Deadlines use **Europe/London**, including daylight saving. Dates without a year
 use the nearest matching calendar date. Unknown due times remain unset in attributes.
@@ -143,7 +179,8 @@ available during connection failures; older homework data is unavailable.
 
 Large homework attributes are excluded from recorder history. Their current value
 is available to templates and automations. The integration keeps the latest
-snapshot, not an accumulating archive of every weekly homework.
+full snapshot, rather than an archive of every weekly homework. The small dated
+star results are retained separately within the cache to maintain the Star Streak.
 
 ## Import the next parent email
 

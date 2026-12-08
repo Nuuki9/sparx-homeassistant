@@ -83,6 +83,7 @@ class ParsingTests(unittest.TestCase):
         result = enrich_record(record, detail, None, datetime(2026, 12, 8, tzinfo=UTC))
         self.assertEqual(result["reading_points"], {"earned": 450, "target": 200})
         self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["progress"], 225)
         self.assertEqual(result["previous_completion"], {"completed": 5, "total": 5})
 
 

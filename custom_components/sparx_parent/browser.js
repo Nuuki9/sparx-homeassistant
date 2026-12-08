@@ -12,6 +12,7 @@ module.exports = async ({page, context}) => {
   const ready = await Promise.race([
     page.waitForFunction(mode => {
       const text = document.body ? document.body.innerText : "";
+      const noHomework = /no (current )?homework/i.test(text);
       if (mode === "overview") {
         const cards = Array.from(document.querySelectorAll("a[href]"))
           .filter(a => /\/v1\/(maths|reader|science)$/.test(new URL(a.href).pathname));
@@ -20,12 +21,14 @@ module.exports = async ({page, context}) => {
           /no (current )?homework/i.test(a.innerText));
       }
       if (mode === "reader") {
-        return /Due date:\s*(?:\d{1,2}\s+[A-Za-z]+|[A-Za-z]+\s+\d{1,2})/.test(text) && /Completion:\s*[\d,]+\s*\/\s*[\d,]+\s*SRP/.test(text);
+        return /Total SRP:\s*[\d,]+/.test(text) && !document.querySelector('[aria-label="Loading"]') &&
+          (noHomework || (/Due date:\s*(?:\d{1,2}\s+[A-Za-z]+|[A-Za-z]+\s+\d{1,2})/.test(text) && /Completion:\s*[\d,]+\s*\/\s*[\d,]+\s*SRP/.test(text)));
       }
       if (mode === "assignment") {
         return /Due:/.test(text) && /\d+%/.test(text);
       }
-      return /Current Homework[\s\S]*Due:[\s\S]*\d+%/.test(text);
+      return /Total XP:\s*[\d,]+/.test(text) && /XP Level:\s*\d+/.test(text) &&
+        (noHomework || /Current Homework[\s\S]*Due:[\s\S]*\d+%/.test(text));
     }, {timeout: 9000}, context.mode).then(() => true).catch(() => false),
     deadline(false, 9500)
   ]);
@@ -51,20 +54,45 @@ module.exports = async ({page, context}) => {
       const current = Array.from(document.querySelectorAll("a[href]"))
         .find(a => /^\/v1\/(maths|science)\/[^/]+$/.test(new URL(a.href).pathname));
       const assignment = current ? new URL(current.href) : null;
+      const books = mode === "reader" ? Array.from(document.querySelectorAll("h3")).map(heading => {
+        const metadata = heading.parentElement.parentElement;
+        const percent = heading.parentElement.innerText.match(/(\d+(?:\.\d+)?)%/);
+        const author = metadata.innerText.match(/(?:^|\n)By\s+([^\n]+)/);
+        return {title: heading.innerText, author: author ? author[1] : null,
+          progress: percent ? Number(percent[1]) : null, description: null};
+      }) : [];
       return {
         text,
         labels: Array.from(document.querySelectorAll("[aria-label], [title]"))
           .map(el => el.getAttribute("aria-label") || el.getAttribute("title"))
           .filter(Boolean),
-        books: Array.from(document.querySelectorAll("h3")).map(heading => ({
-          title: heading.innerText,
-          text: heading.parentElement.innerText
-        })).filter(book => !/^(Current|Previous) Homework$/.test(book.title)),
+        books,
+        current_book: books[0] || null,
         assignment_id: assignment ? assignment.pathname.split("/").pop() : null,
         assignment_url: current ? current.href : null
       };
     }, context.mode),
     deadline(null, 2500)
   ]);
+  if (data && context.mode === "reader" && data.current_book) {
+    // Summary is a read-only dialog on the same page. Keep homework usable if
+    // the optional summary fails to open after a portal layout change.
+    try {
+      const clicked = await page.evaluate(() => {
+        const summary = Array.from(document.querySelectorAll("span"))
+          .find(el => el.textContent.trim() === "Read a summary");
+        if (summary) summary.click();
+        return Boolean(summary);
+      });
+      if (clicked) {
+        await page.waitForSelector('[role="dialog"]', {timeout: 2000});
+        data.current_book.description = await page.evaluate(() => {
+          const dialog = document.querySelector('[role="dialog"]');
+          const id = dialog?.getAttribute("aria-describedby");
+          return id ? document.getElementById(id)?.innerText.trim() || null : null;
+        });
+      }
+    } catch (_) { /* Optional book metadata stays unknown. */ }
+  }
   return {data: data ? {ok: true, data} : {ok: false, error: "The browser stopped responding"}, type: "application/json"};
 };

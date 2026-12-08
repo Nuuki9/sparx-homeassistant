@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfTime
 from homeassistant.core import HomeAssistant
@@ -38,6 +38,17 @@ async def async_setup_entry(
                 SparxProductSensor(coordinator, product, "due_at"),
             ]
         )
+        if product != "reader":
+            entities.extend(
+                [
+                    SparxRecognitionSensor(coordinator, product, "xp_level"),
+                    SparxRecognitionSensor(coordinator, product, "total_xp"),
+                ]
+            )
+    entities.extend(
+        SparxRecognitionSensor(coordinator, "reader", key)
+        for key in ("total_srp", "star_streak", "current_book", "current_book_progress")
+    )
     async_add_entities(entities)
 
 
@@ -132,6 +143,7 @@ class SparxProductSensor(SparxEntity, SensorEntity):
         if key == "progress":
             self._attr_native_unit_of_measurement = PERCENTAGE
             self._attr_icon = "mdi:progress-check"
+            self._attr_state_class = SensorStateClass.MEASUREMENT
         else:
             self._attr_device_class = SensorDeviceClass.TIMESTAMP
 
@@ -159,3 +171,65 @@ class SparxProductSensor(SparxEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict:
         return self.coordinator.assignment(self.record)
+
+
+class SparxRecognitionSensor(SparxEntity, SensorEntity):
+    """A subject-specific account achievement or current reading metric."""
+
+    _unrecorded_attributes = frozenset({"description"})
+
+    def __init__(self, coordinator, product, key):
+        super().__init__(coordinator, f"{product}_{key}")
+        self.product = product
+        self.key = key
+        labels = {
+            "xp_level": "XP Level",
+            "total_xp": "Total XP",
+            "total_srp": "Total SRP",
+            "star_streak": "Star Streak",
+            "current_book": "Current Book",
+            "current_book_progress": "Current Book progress",
+        }
+        self._attr_name = f"{PRODUCTS[product]} - {labels[key]}"
+        self._attr_icon = "mdi:star-circle" if key != "current_book" else "mdi:book-open-page-variant"
+        if key in ("total_xp", "total_srp"):
+            self._attr_native_unit_of_measurement = "XP" if key == "total_xp" else "SRP"
+            self._attr_state_class = SensorStateClass.TOTAL_INCREASING
+        elif key != "current_book":
+            self._attr_state_class = SensorStateClass.MEASUREMENT
+        if key == "current_book_progress":
+            self._attr_native_unit_of_measurement = PERCENTAGE
+        elif key == "star_streak":
+            self._attr_native_unit_of_measurement = "assignments"
+
+    @property
+    def record(self):
+        return next((r for r in self.coordinator.homework if r["product"] == self.product), {})
+
+    @property
+    def available(self):
+        return super().available and bool(self.record)
+
+    @property
+    def native_value(self):
+        if self.key == "star_streak":
+            return self.coordinator.reader_star_streak["count"]
+        if self.key.startswith("current_book"):
+            return (self.record.get("current_book") or {}).get(
+                "title" if self.key == "current_book" else "progress"
+            )
+        return self.record.get(self.key)
+
+    @property
+    def extra_state_attributes(self):
+        attributes = {"subject": PRODUCTS[self.product]}
+        if self.key == "current_book":
+            book = self.record.get("current_book") or {}
+            attributes.update(author=book.get("author"), description=book.get("description"))
+        elif self.key == "current_book_progress":
+            attributes["book"] = (self.record.get("current_book") or {}).get("title")
+        elif self.key == "star_streak":
+            attributes.update(
+                {key: value for key, value in self.coordinator.reader_star_streak.items() if key != "count"}
+            )
+        return attributes
