@@ -8,6 +8,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import SectionConfig, section
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
@@ -19,12 +20,15 @@ from .const import (
     CONF_EMAIL_CHILD,
     CONF_EMAIL_ENABLED,
     CONF_EMAIL_ENTRY,
+    CONF_EMAIL_LATE_DAYS,
     CONF_INTERVAL,
     CONF_LOOK_AHEAD,
     CONF_PORTAL_URL,
-    CONF_VALID_FROM,
+    CONF_TOKEN_WARNING_DAYS,
+    DEFAULT_EMAIL_LATE_DAYS,
     DEFAULT_INTERVAL,
     DEFAULT_LOOK_AHEAD,
+    DEFAULT_TOKEN_WARNING_DAYS,
     DOMAIN,
 )
 from .parsing import SparxError, school_from_url
@@ -37,7 +41,7 @@ class EmailSettingsError(SparxError):
 
 
 class SparxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    VERSION = 2
+    VERSION = 3
 
     async def async_step_user(self, user_input: dict | None = None):
         errors = {}
@@ -72,6 +76,7 @@ class SparxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry = self._get_reconfigure_entry()
         errors = {}
         if user_input is not None:
+            user_input = form_values(user_input)
             try:
                 await async_apply_connection(self.hass, entry, user_input)
                 self.hass.config_entries.async_update_entry(entry, options=poll_options(entry, user_input))
@@ -95,6 +100,7 @@ class SparxOptionsFlow(config_entries.OptionsFlow):
     async def async_step_init(self, user_input: dict | None = None):
         errors = {}
         if user_input is not None:
+            user_input = form_values(user_input)
             try:
                 await async_apply_connection(self.hass, self.config_entry, user_input)
             except EmailSettingsError:
@@ -118,7 +124,6 @@ def connection_schema(entry):
         (vol.Optional(CONF_PORTAL_URL) if entry else vol.Required(CONF_PORTAL_URL)): selector.TextSelector(
             selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
         ),
-        vol.Optional(CONF_VALID_FROM): selector.DateSelector(),
         vol.Required(
             CONF_INTERVAL,
             default=(entry.options.get(CONF_INTERVAL, DEFAULT_INTERVAL) if entry else DEFAULT_INTERVAL),
@@ -129,23 +134,44 @@ def connection_schema(entry):
         ): vol.All(vol.Coerce(int), vol.Range(min=0, max=365)),
     }
     if entry:
-        fields.update(
+        email_fields = {
+            vol.Optional(CONF_EMAIL_ENABLED, default=entry.options.get(CONF_EMAIL_ENABLED, False)): bool,
+            vol.Optional(
+                CONF_EMAIL_ENTRY,
+                **(
+                    {"default": entry.options[CONF_EMAIL_ENTRY]}
+                    if entry.options.get(CONF_EMAIL_ENTRY)
+                    else {}
+                ),
+            ): selector.ConfigEntrySelector(selector.ConfigEntrySelectorConfig(integration="imap")),
+            vol.Optional(
+                CONF_EMAIL_CHILD, default=entry.options.get(CONF_EMAIL_CHILD) or entry.data["child"]
+            ): str,
+            vol.Required(
+                CONF_EMAIL_LATE_DAYS, default=entry.options.get(CONF_EMAIL_LATE_DAYS, DEFAULT_EMAIL_LATE_DAYS)
+            ): vol.All(vol.Coerce(int), vol.Range(min=0, max=365)),
+            vol.Required(
+                CONF_TOKEN_WARNING_DAYS,
+                default=entry.options.get(CONF_TOKEN_WARNING_DAYS, DEFAULT_TOKEN_WARNING_DAYS),
+            ): vol.All(vol.Coerce(int), vol.Range(min=1, max=20)),
+        }
+        return vol.Schema(
             {
-                vol.Optional(CONF_EMAIL_ENABLED, default=entry.options.get(CONF_EMAIL_ENABLED, False)): bool,
-                vol.Optional(
-                    CONF_EMAIL_ENTRY,
-                    **(
-                        {"default": entry.options[CONF_EMAIL_ENTRY]}
-                        if entry.options.get(CONF_EMAIL_ENTRY)
-                        else {}
-                    ),
-                ): selector.ConfigEntrySelector(selector.ConfigEntrySelectorConfig(integration="imap")),
-                vol.Optional(
-                    CONF_EMAIL_CHILD, default=entry.options.get(CONF_EMAIL_CHILD) or entry.data["child"]
-                ): str,
+                vol.Required("email", default={}): section(
+                    vol.Schema(email_fields), SectionConfig(collapsed=False)
+                ),
+                vol.Required("web", default={}): section(vol.Schema(fields), SectionConfig(collapsed=False)),
             }
         )
     return vol.Schema(fields)
+
+
+def form_values(supplied):
+    """Keep stored options flat while presenting clearly separated UI sections."""
+    values = {key: value for key, value in supplied.items() if key not in ("email", "web")}
+    values.update(supplied.get("email", {}))
+    values.update(supplied.get("web", {}))
+    return values
 
 
 def poll_options(entry, supplied):
@@ -159,6 +185,11 @@ def poll_options(entry, supplied):
     for key in (CONF_EMAIL_ENABLED, CONF_EMAIL_ENTRY, CONF_EMAIL_CHILD):
         if key in supplied or key in previous:
             options[key] = supplied.get(key, previous.get(key))
+    for key, default in (
+        (CONF_EMAIL_LATE_DAYS, DEFAULT_EMAIL_LATE_DAYS),
+        (CONF_TOKEN_WARNING_DAYS, DEFAULT_TOKEN_WARNING_DAYS),
+    ):
+        options[key] = int(supplied.get(key, previous.get(key, default)))
     if options.get(CONF_EMAIL_CHILD):
         options[CONF_EMAIL_CHILD] = options[CONF_EMAIL_CHILD].strip()
     return options

@@ -8,28 +8,48 @@
         "data": {
           "browser_url": "Browserless / Playwright address",
           "portal_url": "Sparx parent email link",
-          "token_valid_from": "Original Sparx email date (optional)",
           "update_interval": "Daytime sync interval (minutes)",
           "look_ahead_days": "Outstanding homework look-ahead (days)"
         }
       },
       "reconfigure": {
         "title": "Update Sparx connection",
-        "description": "Change the browser address or paste a replacement parent link. Leave the parent link blank to keep the saved one. Only enter the original Sparx email date if it is known; a new manual link without a date has unknown validity. Optional email ingestion uses the selected IMAP connection and its folder, with a separate Sparx-only search. Its existing search and message read status are unchanged. The subject name routes emails to this child; the portal verifies the identity.",
-        "data": {
-          "browser_url": "Browserless / Playwright address",
-          "portal_url": "Replacement Sparx parent link (optional)",
-          "token_valid_from": "Original Sparx email date (optional)",
-          "update_interval": "Daytime sync interval (minutes)",
-          "look_ahead_days": "Outstanding homework look-ahead (days)",
-          "email_enabled": "Import links from email automatically",
-          "email_imap_entry": "Existing IMAP connection",
-          "email_child": "Child name in email subjects"
+        "description": "Configure email ingestion first, then the browser connection and homework polling below. Leave a replacement parent link blank to keep the saved one. Token validity is learned from the original Sparx email; without that email date it remains unknown.",
+        "sections": {
+          "email": {
+            "name": "Email ingestion",
+            "data": {
+              "email_enabled": "Import links from email automatically",
+              "email_imap_entry": "Existing IMAP connection",
+              "email_child": "Child name in email subjects",
+              "email_late_days": "Warn when email is older than (days; 0 disables)",
+              "token_warning_days": "Warn when token has this many days remaining"
+            },
+            "data_description": {
+              "email_imap_entry": "Use an existing Home Assistant IMAP connection. Changing it starts a check when automatic ingestion is enabled.",
+              "email_child": "The name used in the weekly email subject. The portal still verifies the child.",
+              "email_late_days": "Default 8 days. Holidays may explain a gap; this produces an advisory notice, not a Repair.",
+              "token_warning_days": "Default 6 days, normally 15 days after the active token email. A Repair appears at 24 hours remaining."
+            }
+          },
+          "web": {
+            "name": "Homework sync",
+            "data": {
+              "browser_url": "Browserless / Playwright address",
+              "portal_url": "Replacement Sparx parent link (optional)",
+              "update_interval": "Daytime sync interval (minutes)",
+              "look_ahead_days": "Outstanding homework look-ahead (days)"
+            },
+            "data_description": {
+              "update_interval": "Applies from 15:00 to 20:00; polling is every two hours otherwise.",
+              "look_ahead_days": "Applies to the outstanding total and subject flags. Overdue work is excluded."
+            }
+          }
         }
       }
     },
     "error": {
-      "cannot_connect": "Could not validate the connection for this child. Check the parent link, browser address, Browserless v1 options and any original email date you supplied.",
+      "cannot_connect": "Could not validate the connection for this child. Check the parent link and browser address.",
       "invalid_email": "Choose an existing IMAP connection and enter the child name used in the weekly email subject."
     },
     "abort": {
@@ -41,21 +61,42 @@
     "step": {
       "init": {
         "title": "Update Sparx connection",
-        "description": "Change the browser address or paste a replacement parent link. Leave the link blank to keep the saved one. Enter the original Sparx email date only if known. The sync interval applies from 15:00 to 20:00; polling is every two hours otherwise. The look-ahead applies only to outstanding totals and binary sensors, with overdue work excluded from all outstanding trackers. Optional email ingestion uses the selected IMAP connection and its folder, with a separate Sparx-only search. Its existing search and message read status are unchanged. The subject name routes emails to this child; the portal verifies the identity.",
-        "data": {
-          "browser_url": "Browserless / Playwright address",
-          "portal_url": "Replacement Sparx parent link (optional)",
-          "token_valid_from": "Original Sparx email date (optional)",
-          "update_interval": "Daytime sync interval (minutes)",
-          "look_ahead_days": "Outstanding homework look-ahead (days)",
-          "email_enabled": "Import links from email automatically",
-          "email_imap_entry": "Existing IMAP connection",
-          "email_child": "Child name in email subjects"
+        "description": "Configure email ingestion first, then the browser connection and homework polling below. Leave a replacement parent link blank to keep the saved one. Token validity is learned from the original Sparx email; without that email date it remains unknown.",
+        "sections": {
+          "email": {
+            "name": "Email ingestion",
+            "data": {
+              "email_enabled": "Import links from email automatically",
+              "email_imap_entry": "Existing IMAP connection",
+              "email_child": "Child name in email subjects",
+              "email_late_days": "Warn when email is older than (days; 0 disables)",
+              "token_warning_days": "Warn when token has this many days remaining"
+            },
+            "data_description": {
+              "email_imap_entry": "Use an existing Home Assistant IMAP connection. Changing it starts a check when automatic ingestion is enabled.",
+              "email_child": "The name used in the weekly email subject. The portal still verifies the child.",
+              "email_late_days": "Default 8 days. Holidays may explain a gap; this produces an advisory notice, not a Repair.",
+              "token_warning_days": "Default 6 days, normally 15 days after the active token email. A Repair appears at 24 hours remaining."
+            }
+          },
+          "web": {
+            "name": "Homework sync",
+            "data": {
+              "browser_url": "Browserless / Playwright address",
+              "portal_url": "Replacement Sparx parent link (optional)",
+              "update_interval": "Daytime sync interval (minutes)",
+              "look_ahead_days": "Outstanding homework look-ahead (days)"
+            },
+            "data_description": {
+              "update_interval": "Applies from 15:00 to 20:00; polling is every two hours otherwise.",
+              "look_ahead_days": "Applies to the outstanding total and subject flags. Overdue work is excluded."
+            }
+          }
         }
       }
     },
     "error": {
-      "cannot_connect": "Could not validate these settings for this child. The saved connection is unchanged. Check the browser address, replacement link and optional original email date.",
+      "cannot_connect": "Could not validate these settings for this child. The saved connection is unchanged. Check the browser address and replacement link.",
       "invalid_email": "Choose an existing IMAP connection and enter the child name used in the weekly email subject."
     }
   },
@@ -66,6 +107,33 @@
       "fix_flow": {
         "abort": {
           "configure": "Opening the Sparx connection settings."
+        }
+      }
+    },
+    "health": {
+      "title": "Sparx needs attention for {name}",
+      "description": "{details}",
+      "fix_flow": {
+        "abort": {
+          "configure": "Opening the relevant connection settings. The issue clears after recovery."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "email_ingestion": {
+        "name": "Email ingestion",
+        "state": {
+          "disabled": "Disabled",
+          "not_checked": "Not checked",
+          "checking": "Checking",
+          "no_matching_email": "No matching email",
+          "up_to_date": "Up to date",
+          "imported": "Imported",
+          "retrying": "Retrying",
+          "source_unavailable": "IMAP unavailable",
+          "rejected": "Email rejected"
         }
       }
     }

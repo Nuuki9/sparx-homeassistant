@@ -8,7 +8,6 @@ from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
@@ -16,7 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .api import SparxClient, read_browser_code
-from .connection import async_validate_connection, connection_data
+from .connection import async_validate_connection, connection_data, known_email_date
 from .const import (
     CONF_BROWSER_URL,
     CONF_INTERVAL,
@@ -29,6 +28,7 @@ from .const import (
     STALE_AFTER_HOURS,
 )
 from .email_ingestion import SparxEmailIngestion
+from .health import SparxHealth
 from .homework import assignment_summary, outstanding
 from .parsing import SparxError
 from .recognition import merge_star_history, star_streak
@@ -47,6 +47,7 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
         self.store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
         self.client: SparxClient | None = None
         self.email = SparxEmailIngestion(self)
+        self.health = SparxHealth(self)
         self.issue_id = f"stale_{entry.entry_id}"
         self._set_next_interval()
 
@@ -80,8 +81,7 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
 
     @property
     def valid_from(self):
-        value = self.entry.data.get(CONF_VALID_FROM)
-        return dt_util.parse_datetime(value) if value else None
+        return known_email_date(self.entry.data)
 
     @property
     def valid_for(self) -> float | None:
@@ -111,6 +111,7 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
     @callback
     def async_options_updated(self) -> None:
         self.email.async_options_updated()
+        self._check_health()
         self._set_next_interval()
         if self._listeners:
             self._schedule_refresh()
@@ -132,29 +133,7 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
 
     @callback
     def _check_health(self, snapshot: dict | None = None) -> None:
-        data = snapshot if snapshot is not None else self.data
-        last_sync = dt_util.parse_datetime(data["last_successful_sync"]) if data else None
-        baseline = last_sync or self.entry.created_at
-        if dt_util.utcnow() - baseline < timedelta(hours=STALE_AFTER_HOURS):
-            ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
-            return
-        last_sync_text = dt_util.as_local(last_sync).strftime("%Y-%m-%d %H:%M %Z") if last_sync else "Never"
-        ir.async_create_issue(
-            self.hass,
-            DOMAIN,
-            self.issue_id,
-            config_entry_id=self.entry.entry_id,
-            is_fixable=True,
-            is_persistent=True,
-            severity=ir.IssueSeverity.WARNING,
-            translation_key="stale_data",
-            data={"entry_id": self.entry.entry_id},
-            translation_placeholders={
-                "name": self.entry.data["child"],
-                "last_sync": last_sync_text,
-                "configuration_url": f"/config/integrations/integration/{DOMAIN}",
-            },
-        )
+        self.health.check(snapshot)
 
     async def _async_update_data(self) -> dict:
         async with self.lock:
@@ -186,7 +165,7 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
                 candidate[key] == self.entry.data[key] for key in (CONF_BROWSER_URL, CONF_PORTAL_URL)
             )
             if credentials_unchanged and not supplied.get(CONF_PORTAL_URL):
-                # Polling preferences and date corrections remain editable while
+                # Polling and email preferences remain editable while
                 # offline. They do not establish a new successful sync.
                 self.hass.config_entries.async_update_entry(self.entry, data=candidate)
                 self.async_update_listeners()
@@ -202,10 +181,6 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
             self._check_health(snapshot)
             await self.store.async_save(snapshot)
 
-    async def async_import_email(
-        self, message: str, valid_from: str | None = None, *, reject_older: bool = False
-    ) -> None:
+    async def async_import_email(self, message: str, *, reject_older: bool = False) -> None:
         supplied = {CONF_PORTAL_URL: message}
-        if valid_from:
-            supplied[CONF_VALID_FROM] = valid_from
         await self.async_update_connection(supplied, reject_older=reject_older)

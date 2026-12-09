@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import voluptuous as vol
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 
-from .const import CONF_VALID_FROM, DOMAIN
+from .const import CONF_EMAIL_TOKEN_HASH, CONF_VALID_FROM, DOMAIN
 from .coordinator import SparxCoordinator
 from .parsing import SparxError
 
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.CALENDAR, Platform.BUTTON, Platform.SELECT]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.CALENDAR, Platform.BUTTON]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
@@ -24,7 +26,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         if entry is None or entry.domain != DOMAIN or not hasattr(entry, "runtime_data"):
             raise ServiceValidationError("Select a loaded Sparx Parent integration")
         try:
-            await entry.runtime_data.async_import_email(call.data["message"], call.data.get(CONF_VALID_FROM))
+            await entry.runtime_data.async_import_email(call.data["message"])
         except SparxError as err:
             raise ServiceValidationError(str(err)) from None
 
@@ -36,7 +38,6 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             {
                 vol.Required("entry_id"): cv.string,
                 vol.Required("message"): cv.string,
-                vol.Optional(CONF_VALID_FROM): cv.string,
             }
         ),
     )
@@ -44,6 +45,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    registry = er.async_get(hass)
+    if old_selector := registry.async_get_entity_id("select", DOMAIN, f"{entry.entry_id}_email_imap_entry"):
+        registry.async_remove(old_selector)
     coordinator = SparxCoordinator(hass, entry)
     await coordinator.async_initialize()
     if coordinator.data is None:
@@ -61,13 +65,13 @@ async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    if entry.version == 1:
+    if entry.version in (1, 2):
         hass.config_entries.async_update_entry(
             entry,
-            data={**entry.data, CONF_VALID_FROM: entry.data.get(CONF_VALID_FROM)},
-            version=2,
+            data={**entry.data, CONF_VALID_FROM: None, CONF_EMAIL_TOKEN_HASH: None},
+            version=3,
         )
-    return entry.version == 2
+    return entry.version == 3
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -77,6 +81,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     ir.async_delete_issue(hass, DOMAIN, f"stale_{entry.entry_id}")
+    persistent_notification.async_dismiss(hass, f"{DOMAIN}_health_{entry.entry_id}")
     coordinator = SparxCoordinator(hass, entry)
     await coordinator.store.async_remove()
     await coordinator.email.store.async_remove()

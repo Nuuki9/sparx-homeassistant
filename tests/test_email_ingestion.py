@@ -92,6 +92,10 @@ class EmailTransportTests(unittest.IsolatedAsyncioTestCase):
         )
         self.connection.start()
 
+    async def read_candidates(self, *args):
+        result = await async_read_candidates(*args)
+        return [result.candidate] if result.candidate else []
+
     async def asyncTearDown(self):
         self.clock.stop()
         self.connection.stop()
@@ -113,7 +117,7 @@ class EmailTransportTests(unittest.IsolatedAsyncioTestCase):
         self.set_messages(
             {"101": email(), "102": email(child="Other Student"), "103": email(sender="other@example.test")}
         )
-        candidates = await async_read_candidates(self.hass, "source", "Example Student", set())
+        candidates = await self.read_candidates(self.hass, "source", "Example Student", set())
         self.assertEqual(len(candidates), 1)
         self.assertEqual(
             parse_qs(urlsplit(portal_url_from_message(candidates[0].message)).query)["token"],
@@ -136,14 +140,24 @@ class EmailTransportTests(unittest.IsolatedAsyncioTestCase):
         self.set_messages({"101": message})
         raw_headers = message.as_bytes().split(b"\n\n")[0] + b"\n\n"
         seen = {hashlib.sha256(raw_headers).hexdigest()}
-        self.assertEqual(await async_read_candidates(self.hass, "source", "Example Student", seen), [])
+        self.assertEqual(await self.read_candidates(self.hass, "source", "Example Student", seen), [])
         self.assertEqual(self.client.uid.await_count, 1)
+
+    async def test_seen_email_still_reports_its_original_date_for_health_checks(self):
+        message = email()
+        self.set_messages({"101": message})
+        headers = message.as_bytes().split(b"\n\n")[0] + b"\n\n"
+        result = await async_read_candidates(
+            self.hass, "source", "Example Student", {hashlib.sha256(headers).hexdigest()}
+        )
+        self.assertIsNone(result.candidate)
+        self.assertEqual(result.latest_date, datetime(2026, 12, 8, 8, tzinfo=UTC))
 
     async def test_only_newest_original_date_is_fetched_regardless_of_arrival_order(self):
         self.set_messages(
             {"101": email(sent=self.now - timedelta(days=1)), "103": email(sent=self.now - timedelta(days=5))}
         )
-        candidates = await async_read_candidates(self.hass, "source", "Example Student", set())
+        candidates = await self.read_candidates(self.hass, "source", "Example Student", set())
         self.assertEqual(
             [candidate.sent_at for candidate in candidates],
             [self.now - timedelta(days=1)],
@@ -163,29 +177,16 @@ class EmailTransportTests(unittest.IsolatedAsyncioTestCase):
                 "103": unknown,
             }
         )
-        self.assertEqual(await async_read_candidates(self.hass, "source", "Example Student", set()), [])
+        self.assertEqual(await self.read_candidates(self.hass, "source", "Example Student", set()), [])
         self.assertFalse(any(call.args[2] == "BODY.PEEK[]" for call in self.client.uid.await_args_list))
 
     async def test_search_failure_still_logs_out_without_closing_the_mailbox(self):
         self.client.uid_search.return_value = SimpleNamespace(result="NO", lines=[b"Search failed"])
         with self.assertRaises(HomeAssistantError):
-            await async_read_candidates(self.hass, "source", "Example Student", set())
+            await self.read_candidates(self.hass, "source", "Example Student", set())
         self.client.logout.assert_awaited_once()
         self.client.close.assert_not_called()
         self.client.protocol.transport.close.assert_called_once()
-
-    async def test_older_than_saved_link_is_rejected_before_fetching_body(self):
-        self.set_messages(
-            {"101": email(sent=self.now - timedelta(days=5)), "102": email(sent=self.now - timedelta(days=1))}
-        )
-        candidates = await async_read_candidates(
-            self.hass, "source", "Example Student", set(), self.now - timedelta(days=1)
-        )
-        self.assertEqual(len(candidates), 1)
-        self.assertEqual(
-            [call.args[1] for call in self.client.uid.await_args_list if call.args[2] == "BODY.PEEK[]"],
-            ["102"],
-        )
 
     async def test_newest_email_is_selected_independently_for_each_child(self):
         self.set_messages(
@@ -198,8 +199,8 @@ class EmailTransportTests(unittest.IsolatedAsyncioTestCase):
                 ),
             }
         )
-        first = await async_read_candidates(self.hass, "source", "Example Student", set())
-        second = await async_read_candidates(self.hass, "source", "Other Student", {first[0].fingerprint})
+        first = await self.read_candidates(self.hass, "source", "Example Student", set())
+        second = await self.read_candidates(self.hass, "source", "Other Student", {first[0].fingerprint})
         self.assertEqual(len(first), 1)
         self.assertEqual(len(second), 1)
         self.assertNotEqual(first[0].fingerprint, second[0].fingerprint)
@@ -214,6 +215,6 @@ class EmailTransportTests(unittest.IsolatedAsyncioTestCase):
                 "102": email(sent=self.now - timedelta(days=21) + timedelta(seconds=1)),
             }
         )
-        candidates = await async_read_candidates(self.hass, "source", "Example Student", set())
+        candidates = await self.read_candidates(self.hass, "source", "Example Student", set())
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0].sent_at, self.now - timedelta(days=21) + timedelta(seconds=1))

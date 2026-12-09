@@ -15,8 +15,3 @@ import_email:
       selector:
         text:
           multiline: true
-    token_valid_from:
-      name: Original email date
-      description: Optional; leave unset when the original date is unknown. Automatically read from recognised email headers when present.
-      selector:
-        date:

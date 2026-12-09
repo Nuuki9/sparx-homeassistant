@@ -1,6 +1,7 @@
 """Per-product outstanding flags using the configured look-ahead."""
 
-from homeassistant.components.binary_sensor import BinarySensorEntity
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
+from homeassistant.helpers.entity import EntityCategory
 
 from .const import PRODUCTS
 from .entity import SparxEntity
@@ -11,6 +12,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         [
             *[SparxOutstandingSensor(entry.runtime_data, product) for product in PRODUCTS],
             SparxGoldReaderSensor(entry.runtime_data),
+            SparxAttentionSensor(entry.runtime_data),
         ]
     )
 
@@ -48,6 +50,28 @@ class SparxOutstandingSensor(SparxEntity, BinarySensorEntity):
             (record for record in self.coordinator.homework if record["product"] == self.product), {}
         )
         return self.coordinator.assignment(record)
+
+
+class SparxAttentionSensor(SparxEntity, BinarySensorEntity):
+    _attr_name = "Attention required"
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "attention_required")
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def is_on(self):
+        return bool(self.coordinator.health.report().reasons)
+
+    @property
+    def extra_state_attributes(self):
+        report = self.coordinator.health.report()
+        return {"severity": report.severity, "reasons": list(report.reasons)}
 
 
 class SparxGoldReaderSensor(SparxEntity, BinarySensorEntity):

@@ -30,6 +30,8 @@ async def async_setup_entry(
         SparxTokenDaysSensor(coordinator),
         SparxEmailStatusSensor(coordinator),
         SparxLastEmailSensor(coordinator),
+        SparxLatestEmailSensor(coordinator),
+        SparxEmailAgeSensor(coordinator),
         SparxHomeworkSensor(coordinator, "today"),
         SparxHomeworkSensor(coordinator, "tomorrow"),
         SparxHomeworkSensor(coordinator, "this_week"),
@@ -137,6 +139,7 @@ class SparxTokenDaysSensor(SparxEntity, SensorEntity):
 
 class SparxEmailStatusSensor(SparxEntity, SensorEntity):
     _attr_name = "Email ingestion"
+    _attr_translation_key = "email_ingestion"
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = EMAIL_STATES
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -156,6 +159,8 @@ class SparxEmailStatusSensor(SparxEntity, SensorEntity):
     def extra_state_attributes(self):
         state = self.coordinator.email.state
         return {
+            "automatic_enabled": self.coordinator.email.enabled,
+            "last_check_manual": state.get("last_check_manual", False),
             "last_checked": state.get("last_checked"),
             "last_email_date": state.get("last_email_date"),
             "error": state.get("error"),
@@ -178,6 +183,42 @@ class SparxLastEmailSensor(SparxEntity, SensorEntity):
     def native_value(self):
         value = self.coordinator.email.state.get("last_imported")
         return datetime.fromisoformat(value) if value else None
+
+
+class SparxLatestEmailSensor(SparxEntity, SensorEntity):
+    _attr_name = "Latest Sparx email"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "latest_sparx_email")
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def native_value(self):
+        return self.coordinator.email.latest_email
+
+
+class SparxEmailAgeSensor(SparxEntity, SensorEntity):
+    _attr_name = "Sparx email age"
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.DAYS
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "sparx_email_age")
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def native_value(self):
+        value = self.coordinator.email.email_age
+        return round(value, 2) if value is not None else None
 
 
 class SparxProductSensor(SparxEntity, SensorEntity):

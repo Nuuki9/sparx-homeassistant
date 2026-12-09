@@ -18,6 +18,10 @@ class SparxError(Exception):
     """A safe, credential-free error message for the UI."""
 
 
+class SparxIdentityError(SparxError):
+    """A candidate link points to a different child or school."""
+
+
 def portal_url_from_message(message: str) -> str:
     """Accept a direct URL, Postmark URL, HTML body, or forwarded MIME email.
 

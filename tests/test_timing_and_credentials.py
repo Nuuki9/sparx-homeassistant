@@ -6,7 +6,7 @@ from email.message import EmailMessage
 
 import homeassistant  # noqa: F401
 
-from custom_components.sparx_parent.connection import connection_data, email_valid_from
+from custom_components.sparx_parent.connection import connection_data, email_valid_from, token_identity
 from custom_components.sparx_parent.parsing import SparxError
 from custom_components.sparx_parent.timing import days_remaining, next_poll_at
 
@@ -73,12 +73,33 @@ class TimingAndCredentialTests(unittest.TestCase):
         message = f"From: Parent <parent@example.com>\nDate: Tue, 08 Dec 2026 19:30:00 +0000\n\nForwarded message\nFrom: Sparx Learning <homework@sparx-learning.com>\nDate: Mon, 07 Dec 2026 08:30:00 +0000\n\n{LINK}"
         self.assertEqual(email_valid_from(message), datetime(2026, 12, 7, 8, 30, tzinfo=UTC))
 
+    def test_attached_forward_preserves_original_date(self):
+        original = EmailMessage()
+        original["From"] = "Sparx Learning <parentupdates@sparx.co.uk>"
+        original["Date"] = "Mon, 07 Dec 2026 08:30:00 +0000"
+        original.set_content(LINK)
+        forwarded = EmailMessage()
+        forwarded["From"] = "Parent <parent@example.com>"
+        forwarded["Date"] = "Tue, 08 Dec 2026 19:30:00 +0000"
+        forwarded.set_content("Original message attached")
+        forwarded.add_attachment(original)
+        self.assertEqual(email_valid_from(forwarded.as_string()), datetime(2026, 12, 7, 8, 30, tzinfo=UTC))
+
+    def test_unrelated_domain_does_not_establish_original_date(self):
+        for domain in ("not-sparx.co.uk", "sparx.co.uk.example.com"):
+            with self.subTest(domain=domain):
+                message = (
+                    f"From: Sparx <parentupdates@{domain}>\nDate: Mon, 07 Dec 2026 08:30:00 +0000\n\n{LINK}"
+                )
+                self.assertIsNone(email_valid_from(message))
+
     def test_manual_replacement_resets_unknown_validity(self):
         now = datetime(2026, 12, 8, tzinfo=UTC)
         previous = {
             "browser_url": "http://browser:3000",
             "portal_url": LINK,
             "token_valid_from": "2026-12-01T00:00:00+00:00",
+            "email_token_hash": token_identity(LINK),
         }
         kept = connection_data(previous, {"browser_url": "http://replacement:3000"}, "Europe/London", now)
         self.assertEqual(kept["token_valid_from"], previous["token_valid_from"])
@@ -87,7 +108,7 @@ class TimingAndCredentialTests(unittest.TestCase):
         )
         self.assertIsNone(changed["token_valid_from"])
 
-    def test_future_validity_date_is_rejected(self):
+    def test_manual_validity_date_is_rejected(self):
         previous = {"browser_url": "http://browser:3000", "portal_url": LINK}
         with self.assertRaises(SparxError):
             connection_data(
@@ -97,31 +118,51 @@ class TimingAndCredentialTests(unittest.TestCase):
                 datetime(2026, 12, 8, tzinfo=UTC),
             )
 
-    def test_naive_date_uses_home_assistant_timezone(self):
+    def test_email_date_uses_original_timezone(self):
         previous = {"browser_url": "http://browser:3000", "portal_url": LINK}
+        message = EmailMessage()
+        message["From"] = "Sparx Learning <parentupdates@sparx.co.uk>"
+        message["Date"] = "Wed, 01 Jul 2026 09:00:00 +0100"
+        message.set_content(LINK)
         data = connection_data(
             previous,
-            {"token_valid_from": "2026-07-01T09:00:00"},
+            {"portal_url": message.as_string()},
             "Europe/London",
             datetime(2026, 7, 2, tzinfo=UTC),
         )
         self.assertEqual(data["token_valid_from"], "2026-07-01T08:00:00+00:00")
 
-    def test_date_only_input_uses_local_midnight_including_dst(self):
-        previous = {"browser_url": "http://browser:3000", "portal_url": LINK}
+    def test_unverified_stored_date_becomes_unknown(self):
+        previous = {
+            "browser_url": "http://browser:3000",
+            "portal_url": LINK,
+            "token_valid_from": "2026-07-01T00:00:00+00:00",
+        }
         data = connection_data(
             previous,
-            {"token_valid_from": "2026-07-01"},
+            {},
             "Europe/London",
             datetime(2026, 7, 2, tzinfo=UTC),
         )
-        self.assertEqual(data["token_valid_from"], "2026-06-30T23:00:00+00:00")
+        self.assertIsNone(data["token_valid_from"])
+        self.assertIsNone(data["email_token_hash"])
 
     def test_existing_timestamp_keeps_email_time_precision(self):
         previous = {
             "browser_url": "http://browser:3000",
             "portal_url": LINK,
             "token_valid_from": "2026-12-07T08:30:00+00:00",
+            "email_token_hash": token_identity(LINK),
         }
         data = connection_data(previous, {}, "Europe/London", datetime(2026, 12, 8, tzinfo=UTC))
         self.assertEqual(data["token_valid_from"], previous["token_valid_from"])
+
+    def test_verified_date_is_bound_to_its_original_token(self):
+        previous = {
+            "browser_url": "http://browser:3000",
+            "portal_url": LINK.replace("example-token", "other-token"),
+            "token_valid_from": "2026-12-07T08:30:00+00:00",
+            "email_token_hash": token_identity(LINK),
+        }
+        data = connection_data(previous, {}, "Europe/London", datetime(2026, 12, 8, tzinfo=UTC))
+        self.assertIsNone(data["token_valid_from"])

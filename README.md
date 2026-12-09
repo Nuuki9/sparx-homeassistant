@@ -56,16 +56,18 @@ ChangeDetection.io installation. Both options can be overridden in the URL.
 
 Paste the full parent email link into the second field. Direct Sparx links and
 Postmark tracking links are accepted. The tracking wrapper is decoded locally.
-The original Sparx email date is optional. Leave it unset when unknown. The form
-asks for a date only; a manually supplied date uses midnight in Home Assistant's
-configured timezone for the validity countdown. A timestamp extracted from an
-original email retains its precision internally.
+Token validity is learned from the original Sparx email. A link alone does not
+establish its original date, so validity remains unknown until an email supplies it.
+The date is displayed without a time, while the original timestamp is retained
+internally for the countdown. Manually entered dates from earlier versions are
+cleared during upgrade because their email provenance cannot be established.
 
 Use the integration's **Configure** cog to change the browser address or supply a
 replacement parent link later. A blank replacement link keeps the saved one.
+Email ingestion settings appear first, followed by a separate homework sync section.
 Connection changes are validated against the same child and school, including a
 complete homework sync, before replacing the working configuration. Polling,
-look-ahead and date-only changes remain editable while offline and do not change
+look-ahead and email settings remain editable while offline and do not change
 the last successful sync timestamp. The **Reconfigure** menu uses the same fields.
 
 The sync interval defaults to **30 minutes** and controls the 15:00–20:00 window.
@@ -88,11 +90,13 @@ One device is created for the child, with these entities:
 | Homework due today / tomorrow / this week | Integer counts of outstanding work due in the period, excluding overdue work and without look-ahead filtering. This week runs Monday through Sunday. `homework` contains just the matching assignments. |
 | Outstanding homework calendar | All-day events on the due dates of outstanding items with known dates, without look-ahead filtering. Completed and overdue homework is removed. The exact deadline is retained in each event description. |
 | Last successful sync | The last time the complete snapshot was retrieved successfully. |
-| Token valid from | Diagnostic date from the original Sparx email or a date explicitly supplied by you, displayed in Home Assistant's timezone. Unknown for manual links without a known original date. |
+| Token valid from | Diagnostic date derived from the original Sparx email, displayed in Home Assistant's timezone. Unknown for manual links without a known original email date. |
 | Token valid for | Diagnostic countdown in days, assuming the documented 21-day lifetime. Unknown when the original date is unknown. |
 | Email ingestion | Diagnostic status of automatic email processing, with last-check time, original date of the last imported email and a credential-free error when applicable. |
 | Last email imported | Diagnostic timestamp of the last successful automatic email import. Unknown until an email has been imported. |
-| IMAP connection | Configuration selector for the saved IMAP account used by this child. It remains available when homework data is stale. |
+| Latest Sparx email | Diagnostic original send timestamp of the latest matching direct email, even if its link cannot be imported. Retained after the email leaves the search window. |
+| Sparx email age | Days since that matching email was sent. Unknown until one is found. |
+| Attention required | Diagnostic binary sensor with severity and reason codes for delivery, token or sync issues. Available for your own alert automations. |
 | Maths / Science - XP Level | The subject's current XP level. |
 | Maths / Science - Total XP | The subject's cumulative XP, with long-term statistics enabled. |
 | Reader - Total SRP | Cumulative Sparx Reading Points, with long-term statistics enabled. |
@@ -101,8 +105,10 @@ One device is created for the child, with these entities:
 | Reader - Current Book | The first, most recently read book shown by the portal. Title as the state; author and description as attributes. If the latest book is finished, it remains shown until another book appears first. |
 | Reader - Current Book progress | That book's completion percentage, separate from weekly SRP homework progress. |
 
-A **Sync now** button requests an immediate refresh. It remains available when the
-homework data is stale. The look-ahead affects only the outstanding integer and
+A **Sync now** button requests an immediate homework refresh. **Check emails now**
+checks the configured IMAP connection immediately, including when automatic ingestion
+is disabled. Both remain available when homework data is stale; the email button
+requires an IMAP connection to be selected. The look-ahead affects only the outstanding integer and
 binary sensors. Due-date sensors show the current assignment regardless of status;
 period counts and the calendar include all outstanding work that is not overdue.
 Undated work remains in the unfiltered data, but cannot be
@@ -174,7 +180,8 @@ between network polls. Diagnostics and Sync now remain available.
 After 24 hours without a successful sync, Home Assistant creates a **Repair**. It
 includes a link to the Sparx configuration page, and its **Fix** button opens the
 connection form. Opening or cancelling the form leaves the issue in place. A
-successful sync clears it automatically. Each child has a separate Repair.
+successful sync clears the stale-data reason; other unresolved health issues may
+remain. Each child has a separate combined alert, as described below.
 
 The last complete snapshot is cached across restarts. The first setup requires a
 successful refresh. On later restarts, cached data less than 24 hours old remains
@@ -198,12 +205,12 @@ After setting up the child with a current parent link:
 3. Select your **Existing IMAP connection**.
 4. Set **Child name in email subjects** to the name used in the weekly subject,
    for example `Daniel`. It defaults to the name from the verified portal.
-5. Save. The first check starts immediately.
+5. Save. Enabling ingestion or changing its account or child name starts a check
+   immediately. Changing homework polling or alert thresholds does not force a
+   mailbox check. Use **Check emails now** to check manually at any time.
 
-The same account can also be changed using **IMAP connection** in the device's
-**Configuration** section. This selector and the Configure form update the same
-setting. Choosing **Not configured** disables automatic ingestion; choosing an
-account does not automatically enable ingestion if it was disabled.
+The IMAP connection is managed only in Configure, rather than through an entity.
+Selecting an account does not automatically enable ingestion if it was disabled.
 
 The selected IMAP connection must be loaded, and its configured folder must
 contain the parent emails. If Gmail filters archive them out of the Inbox, choose
@@ -228,10 +235,11 @@ mailbox with their respective subject names.
 Matching new-message events trigger an immediate check. Periodic checks are a
 fallback: once every **24 hours** while homework syncing is healthy and the token
 has more than 24 hours remaining, or every **3 hours** when its validity is unknown,
-it has 24 hours or less remaining, or homework syncing is failing/stale. The existing
+it has 24 hours or less remaining, homework syncing is failing/stale, or an email
+check/import has failed. The existing
 local health clock decides when a mail check is due; it does not query Gmail on
 each clock tick. Restarting Home Assistant respects the saved last-check time.
-Enabling ingestion or changing its email settings starts a fresh check immediately.
+Enabling ingestion or changing its account or child name starts a fresh check immediately.
 
 The periodic search catches emails missed while Home Assistant was stopped,
 excluded by the existing IMAP search (for example, read messages), or when several
@@ -256,9 +264,42 @@ internally, without placing full messages on the event bus or in automation trac
 The mailbox account permissions remain those granted to the IMAP connection;
 searching only Sparx messages limits processing, not account access.
 
-Use **Email ingestion** and **Last email imported** to check operation. Automatic
-matching expects the original Sparx sender and subject; manually forwarded emails
-with a different sender or an `Fwd:` subject can still use the action below.
+Use **Email ingestion**, **Latest Sparx email** and **Last email imported** to check
+operation. The status shows **Checking** while a request runs, **No matching email**
+after an empty search, or a result/error afterwards. Delivery age, import time and
+the active token's original date are separate: receiving an unusable email must
+not make an old token look newer.
+
+Automatic matching expects the original Sparx sender and subject. Ordinary forwards
+with a different sender or an `Fwd:` subject are excluded. They can still use the
+manual action below when an original link and date are preserved. Arrange direct
+delivery from the school for reliable automatic ingestion.
+
+### Delivery and token health
+
+The integration maintains at most one advisory notification or Repair per child.
+Related conditions share the same alert, changes update it, and recovery clears it.
+Unchanged advisory notifications are not repeatedly recreated after dismissal.
+Alerts include links to the relevant settings. Repair **Fix** opens Sparx Configure,
+or the source IMAP reauthentication flow for a definite authentication failure.
+
+| Condition | Default response |
+| --- | --- |
+| First successful mailbox check finds no matching direct email | Nonblocking advisory to check the folder, child name and school mailing list. A manually supplied link can continue working. |
+| Latest matching email is older than 8 days | Advisory only, since holidays may explain the gap. Configure the threshold or set it to 0 to disable this warning. |
+| Active token has 6 days or less remaining | Warning notification. Configure this threshold from 1 to 20 days; the default corresponds to an email about 15 days old. |
+| Active token has 24 hours or less remaining, or reaches its estimated expiry | Repair. Expiry is an estimate based on 21 days; homework availability still follows successful syncs. |
+| IMAP access or candidate-link validation fails temporarily | Diagnostic error, retrying every 3 hours. A continuous failure lasting 24 hours becomes a Repair. |
+| Definite IMAP authentication failure, missing link in a matching email, or wrong child/school | Immediate Repair. The working link is preserved. |
+| No matching email has ever been confirmed | Delivery remains unverified. With ingestion enabled, follow-up uses the time it was enabled: the normal delivery advisory, then a Repair after 15 days by default. No expiry date is invented. |
+| No complete homework sync for 24 hours | Repair and unavailable homework entities; diagnostics and both buttons remain accessible. |
+
+The unverified-access follow-up period is 21 days minus the token warning threshold.
+The latest confirmed email date is retained beyond the 21-day search window, so
+its age continues to increase. Turning automatic ingestion off suppresses delivery
+and mailbox-failure alerts; token and homework-sync health are still monitored.
+Home Assistant notifications are local persistent notifications, not phone pushes.
+Use **Attention required** and its attributes to build your preferred notifications.
 
 ## Manual email or link import
 
@@ -279,10 +320,9 @@ the working link. This manual action remains available alongside automatic inges
 If the supplied message contains a recognised original Sparx Date header, the
 integration uses it as `Token valid from`. Attached messages and common inline
 forwarded headers are supported. It does not use the forwarding parent's Date
-header. A replacement manual link resets validity to unknown unless an original
-date is supplied. Updating the browser alone preserves the known date. The optional
-`token_valid_from` action field can explicitly supply the original date. Existing
-stored timestamps and timestamp inputs to the action remain supported.
+header. A replacement manual link resets validity to unknown unless its original
+email is supplied. Updating the browser alone preserves the known email-derived
+date. Dates cannot be entered separately in the configuration or import action.
 
 The portal link is an access credential. It is stored in Home Assistant's config
 entry storage and included in HA backups. It is omitted from sensor attributes and

@@ -20,8 +20,9 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
 from custom_components.sparx_parent.api import SparxClient
+from custom_components.sparx_parent.connection import token_identity
 from custom_components.sparx_parent.const import DOMAIN
-from custom_components.sparx_parent.email_ingestion import ParentEmail
+from custom_components.sparx_parent.email_ingestion import EmailSearchResult, ParentEmail
 from custom_components.sparx_parent.parsing import SparxError
 
 
@@ -121,6 +122,20 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.hass.states.async_all("calendar")), 1)
         return result["result"]
 
+    async def configure_options(self, flow_id, supplied):
+        email_keys = {
+            "email_enabled",
+            "email_imap_entry",
+            "email_child",
+            "email_late_days",
+            "token_warning_days",
+        }
+        grouped = {
+            "email": {key: value for key, value in supplied.items() if key in email_keys},
+            "web": {key: value for key, value in supplied.items() if key not in email_keys},
+        }
+        return await self.hass.config_entries.options.async_configure(flow_id, grouped)
+
     async def test_setup_and_data_entities(self):
         entry = await self.configure()
         self.assertTrue(entry.runtime_data.last_update_success)
@@ -179,7 +194,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         coordinator = entry.runtime_data
         result = await self.hass.config_entries.options.async_init(entry.entry_id)
         self.assertEqual(result["type"], "form")
-        result = await self.hass.config_entries.options.async_configure(
+        result = await self.configure_options(
             result["flow_id"],
             {"browser_url": "ws://replacement-browser:3000", "portal_url": self.link("replacement-token")},
         )
@@ -202,7 +217,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
     async def test_blank_link_in_options_keeps_existing_credentials(self):
         entry = await self.configure()
         result = await self.hass.config_entries.options.async_init(entry.entry_id)
-        result = await self.hass.config_entries.options.async_configure(
+        result = await self.configure_options(
             result["flow_id"], {"browser_url": "http://other-browser:3000", "portal_url": ""}
         )
         self.assertEqual(result["type"], "create_entry")
@@ -212,7 +227,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         entry = await self.configure()
         previous = dict(entry.data)
         result = await self.hass.config_entries.options.async_init(entry.entry_id)
-        result = await self.hass.config_entries.options.async_configure(
+        result = await self.configure_options(
             result["flow_id"],
             {"browser_url": "http://other-browser:3000", "portal_url": self.link("invalid-token")},
         )
@@ -227,7 +242,10 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         )
         result = await self.hass.config_entries.flow.async_configure(
             result["flow_id"],
-            {"browser_url": "http://browser:3000", "portal_url": self.link("replacement-token")},
+            {
+                "email": {},
+                "web": {"browser_url": "http://browser:3000", "portal_url": self.link("replacement-token")},
+            },
         )
         self.assertEqual(result["type"], "abort")
         self.assertEqual(result["reason"], "reconfigure_successful")
@@ -245,7 +263,13 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(sync.state, "unavailable")
         for name, state in states.items():
             if "Token valid" not in name and not name.endswith(
-                ("Last successful sync", "Email ingestion", "Last email imported")
+                (
+                    "Last successful sync",
+                    "Email ingestion",
+                    "Last email imported",
+                    "Latest Sparx email",
+                    "Sparx email age",
+                )
             ):
                 self.assertEqual(state.state, "unavailable")
         self.assertTrue(
@@ -261,7 +285,13 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         for domain in ("binary_sensor", "calendar"):
-            self.assertTrue(all(state.state == "unavailable" for state in self.hass.states.async_all(domain)))
+            self.assertTrue(
+                all(
+                    state.state == "unavailable"
+                    for state in self.hass.states.async_all(domain)
+                    if not state.name.endswith("Attention required")
+                )
+            )
         for name, state in states.items():
             if "Token valid" in name:
                 self.assertEqual(state.state, "unknown")
@@ -289,23 +319,18 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(self.read_calls), calls)
         self.assertTrue(entry.runtime_data.is_fresh)
 
-    async def test_explicit_original_date_sets_diagnostics(self):
+    async def test_original_email_date_sets_diagnostics(self):
         entry = await self.configure()
-        original_date = entry.runtime_data.today - timedelta(days=3)
-        result = await self.hass.config_entries.options.async_init(entry.entry_id)
-        result = await self.hass.config_entries.options.async_configure(
-            result["flow_id"],
-            {"browser_url": "http://browser:3000", "token_valid_from": original_date.isoformat()},
-        )
-        self.assertEqual(result["type"], "create_entry")
+        original_date = dt_util.utcnow().replace(microsecond=0) - timedelta(days=3)
+        message = self.parent_email(sent=original_date)
+        await entry.runtime_data.async_import_email(message.message)
         await self.hass.async_block_till_done()
-        self.assertEqual(entry.runtime_data.valid_from.date(), original_date)
-        self.assertGreater(entry.runtime_data.valid_for, 17)
-        self.assertLessEqual(entry.runtime_data.valid_for, 18)
+        self.assertEqual(entry.runtime_data.valid_from, original_date)
+        self.assertAlmostEqual(entry.runtime_data.valid_for, 18, places=1)
         sensor = next(
             state for state in self.hass.states.async_all("sensor") if state.name.endswith("Token valid from")
         )
-        self.assertEqual(sensor.state, original_date.isoformat())
+        self.assertEqual(sensor.state, original_date.date().isoformat())
         self.assertEqual(sensor.attributes["device_class"], "date")
 
     async def test_repair_opens_connection_form_and_does_not_clear_issue(self):
@@ -322,13 +347,65 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("next_flow", result)
         self.assertIsNotNone(ir.async_get(self.hass).async_get_issue(DOMAIN, entry.runtime_data.issue_id))
 
+    async def test_auth_repair_opens_source_reauth_and_handles_aborted_flow(self):
+        from custom_components.sparx_parent.repairs import SparxConnectionRepairFlow
+
+        entry = await self.configure()
+        original_get = self.hass.config_entries.async_get_entry
+        original_known = self.hass.config_entries.async_get_known_entry
+        source = SimpleNamespace(domain="imap", entry_id="example-imap", data={"server": "example.com"})
+        for reauth_result in ({"flow_id": "example-reauth", "type": "form"}, {"type": "abort"}):
+            with self.subTest(reauth_result=reauth_result):
+                flow = SparxConnectionRepairFlow()
+                flow.hass = self.hass
+                flow.data = {"entry_id": entry.entry_id, "imap_entry_id": source.entry_id, "reauth": True}
+                with (
+                    patch.object(
+                        self.hass.config_entries,
+                        "async_get_entry",
+                        side_effect=lambda identity: (
+                            source if identity == source.entry_id else original_get(identity)
+                        ),
+                    ),
+                    patch.object(
+                        self.hass.config_entries.flow, "async_init", AsyncMock(return_value=reauth_result)
+                    ) as start,
+                    patch.object(
+                        self.hass.config_entries.flow,
+                        "async_get",
+                        return_value={"context": {"entry_id": source.entry_id}},
+                    ),
+                    patch.object(
+                        self.hass.config_entries,
+                        "async_get_known_entry",
+                        side_effect=lambda identity: (
+                            source if identity == source.entry_id else original_known(identity)
+                        ),
+                    ),
+                    patch.object(
+                        self.hass.config_entries.options,
+                        "async_init",
+                        wraps=self.hass.config_entries.options.async_init,
+                    ) as options,
+                ):
+                    result = await flow.async_step_init()
+                start.assert_awaited_once_with(
+                    "imap", context={"source": "reauth", "entry_id": source.entry_id}, data=source.data
+                )
+                self.assertEqual(result["type"], "abort")
+                self.assertIn("next_flow", result)
+                if "flow_id" in reauth_result:
+                    options.assert_not_awaited()
+                else:
+                    options.assert_awaited_once_with(entry.entry_id)
+
     async def test_existing_version_one_entry_is_migrated(self):
         entry = await self.configure()
         unique_id = entry.unique_id
         self.hass.config_entries.async_update_entry(entry, version=1, options={"update_interval": 10})
         self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))
         await self.hass.async_block_till_done()
-        self.assertEqual(entry.version, 2)
+        self.assertEqual(entry.version, 3)
         self.assertEqual(entry.options["update_interval"], 10)
         self.assertIsNone(entry.data["token_valid_from"])
         self.assertEqual(entry.unique_id, unique_id)
@@ -518,7 +595,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         old_sync = entry.runtime_data.data["last_successful_sync"]
         self.read_should_fail = True
         result = await self.hass.config_entries.options.async_init(entry.entry_id)
-        result = await self.hass.config_entries.options.async_configure(
+        result = await self.configure_options(
             result["flow_id"],
             {"browser_url": "http://browser:3000", "update_interval": 45, "look_ahead_days": 2},
         )
@@ -626,6 +703,10 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         message.set_content("A weekly homework summary:\n" + self.link(token), cte="quoted-printable")
         return ParentEmail(hashlib.sha256(message.as_bytes()).hexdigest(), sent, message.as_string())
 
+    def email_result(self, candidates):
+        newest = max(candidates, key=lambda candidate: candidate.sent_at) if candidates else None
+        return EmailSearchResult(newest.sent_at, newest) if newest else EmailSearchResult()
+
     async def enable_email(self, entry, candidates):
         self.imap_source = SimpleNamespace(
             domain="imap",
@@ -644,12 +725,12 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         )
         lookup.start()
         self.addCleanup(lookup.stop)
-        reader = AsyncMock(return_value=candidates)
+        reader = AsyncMock(return_value=self.email_result(candidates))
         transport = patch("custom_components.sparx_parent.email_ingestion.async_read_candidates", new=reader)
         transport.start()
         self.addCleanup(transport.stop)
         result = await self.hass.config_entries.options.async_init(entry.entry_id)
-        result = await self.hass.config_entries.options.async_configure(
+        result = await self.configure_options(
             result["flow_id"],
             {
                 "browser_url": "http://browser:3000",
@@ -686,7 +767,9 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         last_sync = entry.runtime_data.last_sync
         imported = entry.runtime_data.email.state["last_imported"]
         calls = len(self.read_calls)
-        reader.return_value = [newer, self.parent_email("older-token", newer.sent_at - timedelta(days=1))]
+        reader.return_value = self.email_result(
+            [newer, self.parent_email("older-token", newer.sent_at - timedelta(days=1))]
+        )
         await entry.runtime_data.email.async_check()
         self.assertEqual(entry.runtime_data.email.state["last_imported"], imported)
         self.assertEqual(entry.runtime_data.last_sync, last_sync)
@@ -701,7 +784,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dict(entry.data), original)
         self.assertIsNone(entry.runtime_data.email.state.get("last_email_fingerprint"))
         self.assertNotIn("invalid-token", str(entry.runtime_data.email.state))
-        reader.return_value = [self.parent_email("valid-retry-token")]
+        reader.return_value = self.email_result([self.parent_email("valid-retry-token")])
         with patch(
             "custom_components.sparx_parent.email_ingestion.dt_util.utcnow",
             return_value=dt_util.utcnow() + timedelta(hours=3, minutes=1),
@@ -717,7 +800,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.portal_child = "Other Student"
         await self.enable_email(entry, [self.parent_email()])
         self.assertEqual(dict(entry.data), original)
-        self.assertEqual(entry.runtime_data.email.status, "retrying")
+        self.assertEqual(entry.runtime_data.email.status, "rejected")
 
     async def test_email_network_failure_and_source_outage_preserve_working_link(self):
         entry = await self.configure()
@@ -747,7 +830,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         entry = await self.configure()
         previous = dict(entry.options)
         result = await self.hass.config_entries.options.async_init(entry.entry_id)
-        result = await self.hass.config_entries.options.async_configure(
+        result = await self.configure_options(
             result["flow_id"],
             {
                 "browser_url": "http://browser:3000",
@@ -792,7 +875,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         entry = await self.configure()
         reader = await self.enable_email(entry, [])
         result = await self.hass.config_entries.options.async_init(entry.entry_id)
-        result = await self.hass.config_entries.options.async_configure(
+        result = await self.configure_options(
             result["flow_id"],
             {
                 "browser_url": "http://browser:3000",
@@ -822,7 +905,12 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         coordinator = entry.runtime_data
         engine = coordinator.email
         self.hass.config_entries.async_update_entry(
-            entry, data={**entry.data, "token_valid_from": (now - timedelta(days=2)).isoformat()}
+            entry,
+            data={
+                **entry.data,
+                "token_valid_from": (now - timedelta(days=2)).isoformat(),
+                "email_token_hash": token_identity(entry.data["portal_url"]),
+            },
         )
         self.assertEqual(engine.check_interval, timedelta(hours=24))
         engine.state["last_checked"] = (now - timedelta(hours=23)).isoformat()
@@ -830,7 +918,12 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         engine.state["last_checked"] = (now - timedelta(hours=24, seconds=1)).isoformat()
         self.assertTrue(engine.check_due)
         self.hass.config_entries.async_update_entry(
-            entry, data={**entry.data, "token_valid_from": (now - timedelta(days=20, hours=1)).isoformat()}
+            entry,
+            data={
+                **entry.data,
+                "token_valid_from": (now - timedelta(days=20, hours=1)).isoformat(),
+                "email_token_hash": token_identity(entry.data["portal_url"]),
+            },
         )
         self.assertEqual(engine.check_interval, timedelta(hours=3))
         engine.state["last_checked"] = (now - timedelta(hours=2)).isoformat()
@@ -840,7 +933,12 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.hass.config_entries.async_update_entry(entry, data={**entry.data, "token_valid_from": None})
         self.assertEqual(engine.check_interval, timedelta(hours=3))
         self.hass.config_entries.async_update_entry(
-            entry, data={**entry.data, "token_valid_from": (now - timedelta(days=2)).isoformat()}
+            entry,
+            data={
+                **entry.data,
+                "token_valid_from": (now - timedelta(days=2)).isoformat(),
+                "email_token_hash": token_identity(entry.data["portal_url"]),
+            },
         )
         coordinator.last_update_success = False
         self.assertEqual(engine.check_interval, timedelta(hours=3))
@@ -852,7 +950,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         calls = len(self.read_calls)
         sent = original.sent_at + timedelta(minutes=30)
         resent = self.parent_email(sent=sent)
-        reader.return_value = [resent]
+        reader.return_value = self.email_result([resent])
         await entry.runtime_data.email.async_check()
         self.assertEqual(entry.runtime_data.valid_from, original.sent_at)
         self.assertEqual(len(self.read_calls), calls)
@@ -860,7 +958,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.runtime_data.email.state["last_email_date"], original.sent_at.isoformat())
         self.assertNotIn("processed", entry.runtime_data.email.state)
 
-    async def test_old_processed_history_is_reduced_to_one_checkpoint(self):
+    async def test_unbound_legacy_checkpoint_is_reset_to_reread_original_email(self):
         entry = await self.configure()
         engine = entry.runtime_data.email
         await engine.store.async_save(
@@ -870,67 +968,200 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         await engine.async_initialize()
-        self.assertEqual(engine.state["last_email_fingerprint"], "latest-fingerprint")
+        self.assertNotIn("last_email_fingerprint", engine.state)
         self.assertNotIn("processed", engine.state)
 
-    async def test_imap_selector_is_a_config_entity_and_updates_options(self):
+    async def test_configuration_groups_email_before_web_without_a_manual_date(self):
         entry = await self.configure()
-        await self.enable_email(entry, [])
-        selected = self.hass.states.async_all("select")[0]
-        registered = entity_registry.async_get(self.hass).async_get(selected.entity_id)
-        self.assertEqual(registered.entity_category, "config")
-        second = SimpleNamespace(
-            domain="imap",
-            entry_id="second-imap-source",
-            title="Other Gmail",
-            data={"folder": "Homework"},
-            state=ConfigEntryState.LOADED,
+        result = await self.hass.config_entries.options.async_init(entry.entry_id)
+        schema = result["data_schema"].schema
+        self.assertEqual([key.schema for key in schema], ["email", "web"])
+        sections = {key.schema: value for key, value in schema.items()}
+        email_keys = {key.schema for key in sections["email"].schema.schema}
+        web_keys = {key.schema for key in sections["web"].schema.schema}
+        self.assertEqual(
+            email_keys,
+            {"email_enabled", "email_imap_entry", "email_child", "email_late_days", "token_warning_days"},
         )
+        self.assertNotIn("token_valid_from", web_keys)
+        self.assertFalse(sections["email"].options["collapsed"])
+        self.assertFalse(sections["web"].options["collapsed"])
+        self.assertEqual(self.hass.states.async_all("select"), [])
+
+    async def test_legacy_manual_date_and_selector_are_cleared_then_email_date_is_learned(self):
+        entry = await self.configure()
+        now = dt_util.utcnow().replace(microsecond=0)
+        self.hass.config_entries.async_update_entry(
+            entry, version=2, data={**entry.data, "token_valid_from": now.isoformat()}
+        )
+        registry = entity_registry.async_get(self.hass)
+        old = registry.async_get_or_create(
+            "select", DOMAIN, f"{entry.entry_id}_email_imap_entry", config_entry=entry
+        )
+        self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))
+        await self.hass.async_block_till_done()
+        self.assertEqual(entry.version, 3)
+        self.assertIsNone(entry.data["token_valid_from"])
+        self.assertIsNone(entry.runtime_data.valid_from)
+        self.assertIsNone(registry.async_get(old.entity_id))
+        original = self.parent_email(sent=now - timedelta(days=1))
+        await self.enable_email(entry, [original])
+        self.assertEqual(entry.runtime_data.valid_from, original.sent_at)
+        self.assertEqual(entry.runtime_data.email.status, "imported")
+
+    async def test_email_settings_trigger_checks_but_web_preferences_do_not(self):
+        entry = await self.configure()
+        reader = await self.enable_email(entry, [])
+        reader.reset_mock()
+        result = await self.hass.config_entries.options.async_init(entry.entry_id)
+        result = await self.configure_options(
+            result["flow_id"],
+            {"browser_url": "http://browser:3000", "update_interval": 45, "look_ahead_days": 3},
+        )
+        self.assertEqual(result["type"], "create_entry")
+        await self.hass.async_block_till_done(wait_background_tasks=True)
+        reader.assert_not_awaited()
+        result = await self.hass.config_entries.options.async_init(entry.entry_id)
+        result = await self.configure_options(
+            result["flow_id"], {"browser_url": "http://browser:3000", "email_child": "Other Student"}
+        )
+        self.assertEqual(result["type"], "create_entry")
+        await self.hass.async_block_till_done(wait_background_tasks=True)
+        reader.assert_awaited_once()
+
+    async def test_changing_imap_connection_triggers_an_immediate_check(self):
+        entry = await self.configure()
+        reader = await self.enable_email(entry, [])
+        reader.reset_mock()
         get_entry = self.hass.config_entries.async_get_entry
-        get_entries = self.hass.config_entries.async_entries
-        with (
-            patch.object(
-                self.hass.config_entries,
-                "async_entries",
-                side_effect=lambda domain=None, **kwargs: (
-                    [self.imap_source, second] if domain == "imap" else get_entries(domain, **kwargs)
-                ),
-            ),
-            patch.object(
-                self.hass.config_entries,
-                "async_get_entry",
-                side_effect=lambda entry_id: second if entry_id == second.entry_id else get_entry(entry_id),
-            ),
+        second = SimpleNamespace(domain="imap", state=ConfigEntryState.LOADED, entry_id="second-source")
+        with patch.object(
+            self.hass.config_entries,
+            "async_get_entry",
+            side_effect=lambda entry_id: second if entry_id == second.entry_id else get_entry(entry_id),
         ):
-            entry.runtime_data.async_update_listeners()
-            await self.hass.async_block_till_done()
-            state = self.hass.states.get(selected.entity_id)
-            self.assertEqual(state.state, "Gmail (INBOX)")
-            self.assertIn("Other Gmail (Homework)", state.attributes["options"])
-            await self.hass.services.async_call(
-                "select",
-                "select_option",
-                {"entity_id": selected.entity_id, "option": "Other Gmail (Homework)"},
-                blocking=True,
+            result = await self.hass.config_entries.options.async_init(entry.entry_id)
+            result = await self.configure_options(
+                result["flow_id"], {"browser_url": "http://browser:3000", "email_imap_entry": second.entry_id}
             )
+            self.assertEqual(result["type"], "create_entry")
             await self.hass.async_block_till_done(wait_background_tasks=True)
-            self.assertEqual(entry.options["email_imap_entry"], second.entry_id)
-            self.assertTrue(entry.options["email_enabled"])
-            entry.runtime_data.data["last_successful_sync"] = (
-                dt_util.utcnow() - timedelta(hours=25)
-            ).isoformat()
+            reader.assert_awaited_once()
+            self.assertEqual(reader.await_args.args[1], second.entry_id)
+
+    async def test_check_emails_button_can_import_with_automatic_ingestion_disabled(self):
+        entry = await self.configure()
+        reader = await self.enable_email(entry, [])
+        result = await self.hass.config_entries.options.async_init(entry.entry_id)
+        await self.configure_options(
+            result["flow_id"], {"browser_url": "http://browser:3000", "email_enabled": False}
+        )
+        await self.hass.async_block_till_done(wait_background_tasks=True)
+        reader.reset_mock()
+        reader.return_value = self.email_result([self.parent_email()])
+        button = next(
+            state for state in self.hass.states.async_all("button") if state.name.endswith("Check emails now")
+        )
+        self.assertNotEqual(button.state, "unavailable")
+        await self.hass.services.async_call("button", "press", {"entity_id": button.entity_id}, blocking=True)
+        await self.hass.async_block_till_done(wait_background_tasks=True)
+        reader.assert_awaited_once()
+        self.assertFalse(entry.options["email_enabled"])
+        self.assertEqual(entry.runtime_data.email.status, "imported")
+        self.assertTrue(entry.runtime_data.email.state["last_check_manual"])
+        self.assertEqual(parse_qs(urlsplit(entry.data["portal_url"]).query)["token"], ["email-token"])
+
+    async def test_email_status_shows_checking_then_no_matching_email(self):
+        import asyncio
+
+        entry = await self.configure()
+        reader = await self.enable_email(entry, [])
+        self.assertEqual(entry.runtime_data.email.status, "no_matching_email")
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_read(*args):
+            started.set()
+            await release.wait()
+            return EmailSearchResult()
+
+        reader.side_effect = delayed_read
+        task = asyncio.create_task(entry.runtime_data.email.async_check(manual=True))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            status = next(
+                state
+                for state in self.hass.states.async_all("sensor")
+                if state.name.endswith("Email ingestion")
+            )
+            self.assertEqual(status.state, "checking")
+            self.assertIsNotNone(status.attributes["last_checked"])
+        finally:
+            release.set()
+            await task
+        self.assertEqual(entry.runtime_data.email.status, "no_matching_email")
+
+    async def test_advisory_is_not_repeated_and_clears_on_success(self):
+        from homeassistant.components import persistent_notification
+        from homeassistant.components.persistent_notification.helpers import (
+            _async_get_or_create_notifications,
+        )
+
+        entry = await self.configure()
+        with patch(
+            "custom_components.sparx_parent.health.persistent_notification.async_create",
+            wraps=persistent_notification.async_create,
+        ) as create:
+            reader = await self.enable_email(entry, [])
+            self.assertEqual(create.call_count, 1)
+            entry.runtime_data._check_health()
             entry.runtime_data._health_tick(dt_util.utcnow())
-            await self.hass.async_block_till_done()
-            self.assertNotEqual(self.hass.states.get(selected.entity_id).state, "unavailable")
-            await self.hass.services.async_call(
-                "select",
-                "select_option",
-                {"entity_id": selected.entity_id, "option": "Not configured"},
-                blocking=True,
+            self.assertEqual(create.call_count, 1)
+            notification_id = f"sparx_parent_health_{entry.entry_id}"
+            self.assertIn(notification_id, _async_get_or_create_notifications(self.hass))
+            reader.return_value = self.email_result([self.parent_email()])
+            await entry.runtime_data.email.async_check()
+            self.assertNotIn(notification_id, _async_get_or_create_notifications(self.hass))
+            attention = next(
+                state
+                for state in self.hass.states.async_all("binary_sensor")
+                if state.name.endswith("Attention required")
             )
-            await self.hass.async_block_till_done(wait_background_tasks=True)
-            self.assertNotIn("email_imap_entry", entry.options)
-            self.assertFalse(entry.options["email_enabled"])
+            self.assertEqual(attention.state, "off")
+
+    async def test_email_date_persists_beyond_search_window(self):
+        entry = await self.configure()
+        original = self.parent_email()
+        reader = await self.enable_email(entry, [original])
+        reader.return_value = EmailSearchResult()
+        later = dt_util.utcnow() + timedelta(days=22)
+        with patch("custom_components.sparx_parent.email_ingestion.dt_util.utcnow", return_value=later):
+            await entry.runtime_data.email.async_check()
+            self.assertEqual(entry.runtime_data.email.latest_email, original.sent_at)
+            self.assertGreater(entry.runtime_data.email.email_age, 21)
+            self.assertIn("token_expired", entry.runtime_data.health.report().reasons)
+
+    async def test_repeated_validation_failures_preserve_failure_start_time(self):
+        entry = await self.configure()
+        await self.enable_email(entry, [self.parent_email("invalid-token")])
+        since = entry.runtime_data.email.state["failure_since"]
+        later = dt_util.utcnow() + timedelta(hours=25)
+        with patch("custom_components.sparx_parent.email_ingestion.dt_util.utcnow", return_value=later):
+            await entry.runtime_data.email.async_check()
+            self.assertEqual(entry.runtime_data.email.state["failure_since"], since)
+            self.assertIn("link_validation", entry.runtime_data.health.report().reasons)
+            self.assertIsNotNone(ir.async_get(self.hass).async_get_issue(DOMAIN, entry.runtime_data.issue_id))
+
+    async def test_new_unusable_email_updates_delivery_age_but_not_token_age(self):
+        entry = await self.configure()
+        old = self.parent_email(sent=dt_util.utcnow().replace(microsecond=0) - timedelta(days=16))
+        reader = await self.enable_email(entry, [old])
+        newer = self.parent_email("invalid-token")
+        reader.return_value = self.email_result([newer])
+        await entry.runtime_data.email.async_check()
+        self.assertEqual(entry.runtime_data.email.latest_email, newer.sent_at)
+        self.assertEqual(entry.runtime_data.valid_from, old.sent_at)
+        self.assertIn("token_warning", entry.runtime_data.health.report().reasons)
+        self.assertEqual(entry.runtime_data.email.state["failure_code"], "link_validation")
 
 
 if __name__ == "__main__":
