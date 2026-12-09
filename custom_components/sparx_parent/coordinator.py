@@ -28,6 +28,7 @@ from .const import (
     DOMAIN,
     STALE_AFTER_HOURS,
 )
+from .email_ingestion import SparxEmailIngestion
 from .homework import assignment_summary, outstanding
 from .parsing import SparxError
 from .recognition import merge_star_history, star_streak
@@ -45,6 +46,7 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
         self.lock = asyncio.Lock()
         self.store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
         self.client: SparxClient | None = None
+        self.email = SparxEmailIngestion(self)
         self.issue_id = f"stale_{entry.entry_id}"
         self._set_next_interval()
 
@@ -54,6 +56,7 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
         cached = await self.store.async_load()
         if isinstance(cached, dict):
             self.data = cached
+        await self.email.async_initialize()
         self._check_health()
         self.entry.async_on_unload(
             async_track_time_interval(
@@ -107,6 +110,7 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
 
     @callback
     def async_options_updated(self) -> None:
+        self.email.async_options_updated()
         self._set_next_interval()
         if self._listeners:
             self._schedule_refresh()
@@ -123,6 +127,7 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
     @callback
     def _health_tick(self, now) -> None:
         self._check_health()
+        self.email.async_schedule()
         self.async_update_listeners()
 
     @callback
@@ -166,12 +171,17 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
             finally:
                 self._set_next_interval()
 
-    async def async_update_connection(self, supplied: dict) -> None:
+    async def async_update_connection(self, supplied: dict, *, reject_older: bool = False) -> None:
         """Change settings only after the replacement can read the same child."""
         async with self.lock:
             candidate = connection_data(
                 dict(self.entry.data), supplied, self.hass.config.time_zone, dt_util.utcnow()
             )
+            issued = (
+                dt_util.parse_datetime(candidate[CONF_VALID_FROM]) if candidate.get(CONF_VALID_FROM) else None
+            )
+            if reject_older and self.valid_from and issued and issued < self.valid_from:
+                raise SparxError("An older email cannot replace the current link")
             credentials_unchanged = all(
                 candidate[key] == self.entry.data[key] for key in (CONF_BROWSER_URL, CONF_PORTAL_URL)
             )
@@ -192,8 +202,10 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
             self._check_health(snapshot)
             await self.store.async_save(snapshot)
 
-    async def async_import_email(self, message: str, valid_from: str | None = None) -> None:
+    async def async_import_email(
+        self, message: str, valid_from: str | None = None, *, reject_older: bool = False
+    ) -> None:
         supplied = {CONF_PORTAL_URL: message}
         if valid_from:
             supplied[CONF_VALID_FROM] = valid_from
-        await self.async_update_connection(supplied)
+        await self.async_update_connection(supplied, reject_older=reject_older)

@@ -15,18 +15,22 @@
       },
       "reconfigure": {
         "title": "Update Sparx connection",
-        "description": "Change the browser address or paste a replacement parent link. Leave the parent link blank to keep the saved one. Only enter the original Sparx email date if it is known; a new manual link without a date has unknown validity.",
+        "description": "Change the browser address or paste a replacement parent link. Leave the parent link blank to keep the saved one. Only enter the original Sparx email date if it is known; a new manual link without a date has unknown validity. Optional email ingestion uses the selected IMAP connection and its folder, with a separate Sparx-only search. Its existing search and message read status are unchanged. The subject name routes emails to this child; the portal verifies the identity.",
         "data": {
           "browser_url": "Browserless / Playwright address",
           "portal_url": "Replacement Sparx parent link (optional)",
           "token_valid_from": "Original Sparx email date (optional)",
           "update_interval": "Daytime sync interval (minutes)",
-          "look_ahead_days": "Outstanding homework look-ahead (days)"
+          "look_ahead_days": "Outstanding homework look-ahead (days)",
+          "email_enabled": "Import links from email automatically",
+          "email_imap_entry": "Existing IMAP connection",
+          "email_child": "Child name in email subjects"
         }
       }
     },
     "error": {
-      "cannot_connect": "Could not validate the connection for this child. Check the parent link, browser address, Browserless v1 options and any original email date you supplied."
+      "cannot_connect": "Could not validate the connection for this child. Check the parent link, browser address, Browserless v1 options and any original email date you supplied.",
+      "invalid_email": "Choose an existing IMAP connection and enter the child name used in the weekly email subject."
     },
     "abort": {
       "already_configured": "This child's Sparx portal is already configured.",
@@ -37,18 +41,22 @@
     "step": {
       "init": {
         "title": "Update Sparx connection",
-        "description": "Change the browser address or paste a replacement parent link. Leave the link blank to keep the saved one. Enter the original Sparx email date only if known. The sync interval applies from 15:00 to 20:00; polling is every two hours otherwise. The look-ahead applies only to outstanding totals and binary sensors, with overdue work excluded from all outstanding trackers.",
+        "description": "Change the browser address or paste a replacement parent link. Leave the link blank to keep the saved one. Enter the original Sparx email date only if known. The sync interval applies from 15:00 to 20:00; polling is every two hours otherwise. The look-ahead applies only to outstanding totals and binary sensors, with overdue work excluded from all outstanding trackers. Optional email ingestion uses the selected IMAP connection and its folder, with a separate Sparx-only search. Its existing search and message read status are unchanged. The subject name routes emails to this child; the portal verifies the identity.",
         "data": {
           "browser_url": "Browserless / Playwright address",
           "portal_url": "Replacement Sparx parent link (optional)",
           "token_valid_from": "Original Sparx email date (optional)",
           "update_interval": "Daytime sync interval (minutes)",
-          "look_ahead_days": "Outstanding homework look-ahead (days)"
+          "look_ahead_days": "Outstanding homework look-ahead (days)",
+          "email_enabled": "Import links from email automatically",
+          "email_imap_entry": "Existing IMAP connection",
+          "email_child": "Child name in email subjects"
         }
       }
     },
     "error": {
-      "cannot_connect": "Could not validate these settings for this child. The saved connection is unchanged. Check the browser address, replacement link and optional original email date."
+      "cannot_connect": "Could not validate these settings for this child. The saved connection is unchanged. Check the browser address, replacement link and optional original email date.",
+      "invalid_email": "Choose an existing IMAP connection and enter the child name used in the weekly email subject."
     }
   },
   "issues": {

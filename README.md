@@ -90,6 +90,9 @@ One device is created for the child, with these entities:
 | Last successful sync | The last time the complete snapshot was retrieved successfully. |
 | Token valid from | Diagnostic date from the original Sparx email or a date explicitly supplied by you, displayed in Home Assistant's timezone. Unknown for manual links without a known original date. |
 | Token valid for | Diagnostic countdown in days, assuming the documented 21-day lifetime. Unknown when the original date is unknown. |
+| Email ingestion | Diagnostic status of automatic email processing, with last-check time, original date of the last imported email and a credential-free error when applicable. |
+| Last email imported | Diagnostic timestamp of the last successful automatic email import. Unknown until an email has been imported. |
+| IMAP connection | Configuration selector for the saved IMAP account used by this child. It remains available when homework data is stale. |
 | Maths / Science - XP Level | The subject's current XP level. |
 | Maths / Science - Total XP | The subject's cumulative XP, with long-term statistics enabled. |
 | Reader - Total SRP | Cumulative Sparx Reading Points, with long-term statistics enabled. |
@@ -113,9 +116,9 @@ their counted assignments. Each subject's three entities expose the same fields
 for that subject only. Account totals, previous assignments, reading history and
 full page snapshots are omitted from these attributes.
 
-The collected snapshot still preserves all source records internally, including
-completed and overdue work, subject-page text and previous completion totals.
-An incomplete assignment past its deadline is exposed with `assignment.status`
+The collected snapshot preserves the current assignment records internally,
+including completed work, subject-page text and previous completion totals.
+A collected incomplete assignment past its deadline is exposed with `assignment.status`
 of `overdue`, separately from `outstanding`. Reader progress is calculated from
 earned versus assigned SRP (for example, 450 / 200 = 225%), while
 `assignment.reading_points` preserves both values. A zero SRP target has no defined
@@ -166,7 +169,7 @@ A failed subject read rejects the whole refresh, so a partial page cannot replac
 a complete snapshot. Existing homework values remain available for up to 24 hours
 after the last complete sync. After that they become unavailable. A local health
 clock checks freshness and updates the validity countdown every minute, even
-between network polls. The three diagnostics and Sync now remain available.
+between network polls. Diagnostics and Sync now remain available.
 
 After 24 hours without a successful sync, Home Assistant creates a **Repair**. It
 includes a link to the Sparx configuration page, and its **Fix** button opens the
@@ -182,9 +185,83 @@ is available to templates and automations. The integration keeps the latest
 full snapshot, rather than an archive of every weekly homework. The small dated
 star results are retained separately within the cache to maintain the Star Streak.
 
-## Import the next parent email
+## Automatic email ingestion
 
-The first version provides an import action. It does not yet monitor an inbox.
+Email ingestion is optional and uses an existing Home Assistant **IMAP** connection.
+It can read Sparx emails from a normal Gmail inbox containing unrelated mail; a
+dedicated mailbox, forwarding rule or automation is not required.
+
+After setting up the child with a current parent link:
+
+1. Open **Sparx Parent → Configure**.
+2. Enable **Import links from email automatically**.
+3. Select your **Existing IMAP connection**.
+4. Set **Child name in email subjects** to the name used in the weekly subject,
+   for example `Daniel`. It defaults to the name from the verified portal.
+5. Save. The first check starts immediately.
+
+The same account can also be changed using **IMAP connection** in the device's
+**Configuration** section. This selector and the Configure form update the same
+setting. Choosing **Not configured** disables automatic ingestion; choosing an
+account does not automatically enable ingestion if it was disabled.
+
+The selected IMAP connection must be loaded, and its configured folder must
+contain the parent emails. If Gmail filters archive them out of the Inbox, choose
+a connection watching the appropriate folder instead. Our reader uses the saved
+connection settings to open a separate short-lived session. The existing IMAP
+connection's search, folder and credentials are not changed or duplicated.
+
+The server search selects undeleted messages from `parentupdates@sparx.co.uk`,
+containing the stable weekly subject text and the configured child's name, within
+the last 21 days. Read and unread messages are both eligible. Headers are checked
+first; full email content is fetched only for new, eligible candidates. Up to 20
+recent matching headers are inspected per check.
+
+An exact sender check and subject pattern then extract the child's name from
+`A weekly update on <child>'s Sparx homework`. Straight and typographic apostrophes
+are supported. Names route messages to an existing child integration; a subject
+line alone does not create a new device or establish identity. The candidate link
+must still read the same school, child and every enabled subject successfully
+before it replaces the working link. Separate child integrations can use the same
+mailbox with their respective subject names.
+
+Matching new-message events trigger an immediate check. Periodic checks are a
+fallback: once every **24 hours** while homework syncing is healthy and the token
+has more than 24 hours remaining, or every **3 hours** when its validity is unknown,
+it has 24 hours or less remaining, or homework syncing is failing/stale. The existing
+local health clock decides when a mail check is due; it does not query Gmail on
+each clock tick. Restarting Home Assistant respects the saved last-check time.
+Enabling ingestion or changing its email settings starts a fresh check immediately.
+
+The periodic search catches emails missed while Home Assistant was stopped,
+excluded by the existing IMAP search (for example, read messages), or when several
+children received messages together. It does not depend on the built-in IMAP event
+reporting every matching message. Homework polling retains its existing schedule
+independently of email checks.
+
+Each child uses their own newest matching email and retains just one successful
+checkpoint: its original date and fingerprint, rather than a history of processed
+emails. Repeated checks or restarts do not import that message again. Older emails
+cannot replace a link with a known newer date. A resent email containing the same
+known token does not extend its validity. Temporary failures leave the working
+link in place and retry on subsequent checks. A failed newest link does not cause
+a fallback to an older one. Emails remain in the mailbox; selecting the newest
+one does not delete the others.
+
+The reader uses `BODY.PEEK` and logs out without changing message flags, marking
+mail read, moving, deleting or expunging messages. It retains only the latest
+checkpoint and diagnostic dates, rather than an email archive. The token is saved only through
+the existing validated connection update. Automatic ingestion calls that update
+internally, without placing full messages on the event bus or in automation traces.
+The mailbox account permissions remain those granted to the IMAP connection;
+searching only Sparx messages limits processing, not account access.
+
+Use **Email ingestion** and **Last email imported** to check operation. Automatic
+matching expects the original Sparx sender and subject; manually forwarded emails
+with a different sender or an `Fwd:` subject can still use the action below.
+
+## Manual email or link import
+
 In **Developer tools → Actions**, select **Sparx Parent: Import parent email or link**,
 choose the integration, and paste the next link or email body.
 
@@ -197,8 +274,7 @@ data:
 
 The candidate must load every enabled subject successfully and identify the same
 school and child before it replaces the current link. A failed candidate preserves
-the working link. Once automatic email ingestion is connected, it can call this
-same import action.
+the working link. This manual action remains available alongside automatic ingestion.
 
 If the supplied message contains a recognised original Sparx Date header, the
 integration uses it as `Token valid from`. Attached messages and common inline
@@ -232,6 +308,29 @@ runs after the repository is public because it reads repository metadata from Gi
 
 This is a prototype. Installation and a successful sync on the target Home
 Assistant instance remain part of the first-release acceptance check.
+
+### Planned: overdue and catch-up homework
+
+The parent FAQ wording for Maths and Reader describes catching up on previous
+homework through the live summary. Overdue work can therefore remain actionable
+and needs its own reporting. Science's equivalent behaviour has not been verified.
+
+The current integration can label a collected current assignment as overdue when
+its deadline passes. It does not yet discover and enumerate older catch-up
+assignments after they leave the current-assignment view. Previous completion
+totals alone do not establish which assignments still need work.
+
+Implementation is deferred until a live catch-up example is available. Use that
+example to identify the portal's fields and navigation, then add separate overdue
+reporting with the subject, original deadline, progress and assignment details.
+Preserve stable assignment identities as work moves from current to catch-up,
+and verify that completing it removes it from the overdue results. Add synthetic
+regression examples for both overdue and cleared states. Check Science separately
+before treating its catch-up support as present or absent.
+
+Upcoming/outstanding trackers continue to exclude overdue work. There are no
+placeholder overdue entities in this version; a zero overdue count must only be
+reported once the relevant portal data can actually be read and understood.
 
 ## License
 

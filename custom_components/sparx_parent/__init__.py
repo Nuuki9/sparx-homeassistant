@@ -14,7 +14,7 @@ from .const import CONF_VALID_FROM, DOMAIN
 from .coordinator import SparxCoordinator
 from .parsing import SparxError
 
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.CALENDAR, Platform.BUTTON]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.CALENDAR, Platform.BUTTON, Platform.SELECT]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
@@ -52,6 +52,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         await coordinator.async_refresh()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coordinator.email.async_start()
     entry.async_on_unload(entry.add_update_listener(async_update_options))
 
 
@@ -78,3 +79,4 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     ir.async_delete_issue(hass, DOMAIN, f"stale_{entry.entry_id}")
     coordinator = SparxCoordinator(hass, entry)
     await coordinator.store.async_remove()
+    await coordinator.email.store.async_remove()

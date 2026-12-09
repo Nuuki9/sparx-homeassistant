@@ -16,6 +16,9 @@ from .api import SparxClient, read_browser_code
 from .connection import async_validate_connection, connection_data
 from .const import (
     CONF_BROWSER_URL,
+    CONF_EMAIL_CHILD,
+    CONF_EMAIL_ENABLED,
+    CONF_EMAIL_ENTRY,
     CONF_INTERVAL,
     CONF_LOOK_AHEAD,
     CONF_PORTAL_URL,
@@ -27,6 +30,10 @@ from .const import (
 from .parsing import SparxError, school_from_url
 
 _DEFAULT_BROWSER = "http://playwright:3000/?stealth=1&--disable-web-security=true"
+
+
+class EmailSettingsError(SparxError):
+    """The selected email source or child name is invalid."""
 
 
 class SparxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -68,6 +75,8 @@ class SparxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 await async_apply_connection(self.hass, entry, user_input)
                 self.hass.config_entries.async_update_entry(entry, options=poll_options(entry, user_input))
+            except EmailSettingsError:
+                errors["base"] = "invalid_email"
             except SparxError:
                 errors["base"] = "cannot_connect"
             else:
@@ -88,6 +97,8 @@ class SparxOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             try:
                 await async_apply_connection(self.hass, self.config_entry, user_input)
+            except EmailSettingsError:
+                errors["base"] = "invalid_email"
             except SparxError:
                 errors["base"] = "cannot_connect"
             else:
@@ -100,40 +111,72 @@ class SparxOptionsFlow(config_entries.OptionsFlow):
 
 
 def connection_schema(entry):
-    return vol.Schema(
-        {
-            vol.Required(
-                CONF_BROWSER_URL, default=entry.data[CONF_BROWSER_URL] if entry else _DEFAULT_BROWSER
-            ): str,
-            (
-                vol.Optional(CONF_PORTAL_URL) if entry else vol.Required(CONF_PORTAL_URL)
-            ): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
-            vol.Optional(CONF_VALID_FROM): selector.DateSelector(),
-            vol.Required(
-                CONF_INTERVAL,
-                default=(entry.options.get(CONF_INTERVAL, DEFAULT_INTERVAL) if entry else DEFAULT_INTERVAL),
-            ): vol.All(vol.Coerce(int), vol.Range(min=5, max=360)),
-            vol.Required(
-                CONF_LOOK_AHEAD,
-                default=(
-                    entry.options.get(CONF_LOOK_AHEAD, DEFAULT_LOOK_AHEAD) if entry else DEFAULT_LOOK_AHEAD
-                ),
-            ): vol.All(vol.Coerce(int), vol.Range(min=0, max=365)),
-        }
-    )
+    fields = {
+        vol.Required(
+            CONF_BROWSER_URL, default=entry.data[CONF_BROWSER_URL] if entry else _DEFAULT_BROWSER
+        ): str,
+        (vol.Optional(CONF_PORTAL_URL) if entry else vol.Required(CONF_PORTAL_URL)): selector.TextSelector(
+            selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+        ),
+        vol.Optional(CONF_VALID_FROM): selector.DateSelector(),
+        vol.Required(
+            CONF_INTERVAL,
+            default=(entry.options.get(CONF_INTERVAL, DEFAULT_INTERVAL) if entry else DEFAULT_INTERVAL),
+        ): vol.All(vol.Coerce(int), vol.Range(min=5, max=360)),
+        vol.Required(
+            CONF_LOOK_AHEAD,
+            default=(entry.options.get(CONF_LOOK_AHEAD, DEFAULT_LOOK_AHEAD) if entry else DEFAULT_LOOK_AHEAD),
+        ): vol.All(vol.Coerce(int), vol.Range(min=0, max=365)),
+    }
+    if entry:
+        fields.update(
+            {
+                vol.Optional(CONF_EMAIL_ENABLED, default=entry.options.get(CONF_EMAIL_ENABLED, False)): bool,
+                vol.Optional(
+                    CONF_EMAIL_ENTRY,
+                    **(
+                        {"default": entry.options[CONF_EMAIL_ENTRY]}
+                        if entry.options.get(CONF_EMAIL_ENTRY)
+                        else {}
+                    ),
+                ): selector.ConfigEntrySelector(selector.ConfigEntrySelectorConfig(integration="imap")),
+                vol.Optional(
+                    CONF_EMAIL_CHILD, default=entry.options.get(CONF_EMAIL_CHILD) or entry.data["child"]
+                ): str,
+            }
+        )
+    return vol.Schema(fields)
 
 
 def poll_options(entry, supplied):
     previous = entry.options if entry else {}
-    return {
+    options = {
         CONF_INTERVAL: int(supplied.get(CONF_INTERVAL, previous.get(CONF_INTERVAL, DEFAULT_INTERVAL))),
         CONF_LOOK_AHEAD: int(
             supplied.get(CONF_LOOK_AHEAD, previous.get(CONF_LOOK_AHEAD, DEFAULT_LOOK_AHEAD))
         ),
     }
+    for key in (CONF_EMAIL_ENABLED, CONF_EMAIL_ENTRY, CONF_EMAIL_CHILD):
+        if key in supplied or key in previous:
+            options[key] = supplied.get(key, previous.get(key))
+    if options.get(CONF_EMAIL_CHILD):
+        options[CONF_EMAIL_CHILD] = options[CONF_EMAIL_CHILD].strip()
+    return options
 
 
 async def async_apply_connection(hass, entry, supplied):
+    options = poll_options(entry, supplied)
+    if options.get(CONF_EMAIL_ENABLED):
+        source = hass.config_entries.async_get_entry(options.get(CONF_EMAIL_ENTRY, ""))
+        child = options.get(CONF_EMAIL_CHILD) or entry.data["child"]
+        if (
+            source is None
+            or source.domain != "imap"
+            or not child.strip()
+            or len(child) > 100
+            or any(char in child for char in "\r\n\x00")
+        ):
+            raise EmailSettingsError("Choose an IMAP connection and a valid child name")
     if entry.state is ConfigEntryState.LOADED and hasattr(entry, "runtime_data"):
         await entry.runtime_data.async_update_connection(supplied)
     else:

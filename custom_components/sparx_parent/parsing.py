@@ -26,9 +26,13 @@ def portal_url_from_message(message: str) -> str:
     """
     if len(message) > 2_000_000:
         raise SparxError("The email is too large to import")
-    texts = [message]
     parsed = Parser(policy=policy.default).parsestr(message)
-    if parsed.get("Content-Type") or parsed.get("MIME-Version"):
+    is_mime = bool(parsed.get("Content-Type") or parsed.get("MIME-Version"))
+    # Encoded RFC822 source can contain a superficially valid URL with a
+    # corrupted token (for example '=3D' and soft line breaks). Only inspect its
+    # decoded MIME text parts; never accept a link from the raw encoded source.
+    texts = [] if is_mime else [message]
+    if is_mime:
         for part in parsed.walk():
             if part.get_content_type() in ("text/plain", "text/html"):
                 try:

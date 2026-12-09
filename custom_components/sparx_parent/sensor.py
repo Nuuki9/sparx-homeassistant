@@ -14,6 +14,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import PRODUCTS
 from .coordinator import SparxCoordinator
+from .email_ingestion import EMAIL_STATES
 from .entity import SparxEntity
 from .homework import due_date, in_period
 
@@ -27,6 +28,8 @@ async def async_setup_entry(
         SparxLastSyncSensor(coordinator),
         SparxTokenDateSensor(coordinator),
         SparxTokenDaysSensor(coordinator),
+        SparxEmailStatusSensor(coordinator),
+        SparxLastEmailSensor(coordinator),
         SparxHomeworkSensor(coordinator, "today"),
         SparxHomeworkSensor(coordinator, "tomorrow"),
         SparxHomeworkSensor(coordinator, "this_week"),
@@ -130,6 +133,51 @@ class SparxTokenDaysSensor(SparxEntity, SensorEntity):
     @property
     def native_value(self):
         return self.coordinator.valid_for
+
+
+class SparxEmailStatusSensor(SparxEntity, SensorEntity):
+    _attr_name = "Email ingestion"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = EMAIL_STATES
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "email_ingestion")
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def native_value(self):
+        return self.coordinator.email.status
+
+    @property
+    def extra_state_attributes(self):
+        state = self.coordinator.email.state
+        return {
+            "last_checked": state.get("last_checked"),
+            "last_email_date": state.get("last_email_date"),
+            "error": state.get("error"),
+        }
+
+
+class SparxLastEmailSensor(SparxEntity, SensorEntity):
+    _attr_name = "Last email imported"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "last_email_imported")
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def native_value(self):
+        value = self.coordinator.email.state.get("last_imported")
+        return datetime.fromisoformat(value) if value else None
 
 
 class SparxProductSensor(SparxEntity, SensorEntity):
