@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
@@ -29,9 +30,10 @@ from .const import (
 )
 from .email_ingestion import SparxEmailIngestion
 from .health import SparxHealth
-from .homework import assignment_summary, outstanding
-from .parsing import SparxError
+from .homework import assignment_summary, is_overdue, outstanding
+from .parsing import SparxError, enrich_record
 from .recognition import merge_star_history, star_streak
+from .snapshot import CACHE_VERSION, valid_snapshot
 from .timing import days_remaining, next_poll_at
 
 _LOGGER = logging.getLogger(__name__)
@@ -49,14 +51,18 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
         self.email = SparxEmailIngestion(self)
         self.health = SparxHealth(self)
         self.issue_id = f"stale_{entry.entry_id}"
+        self.attempt = {"outcome": "not_attempted", "consecutive_failures": 0}
         self._set_next_interval()
 
     async def async_initialize(self) -> None:
         code = await self.hass.async_add_executor_job(read_browser_code)
         self.client = SparxClient(async_get_clientsession(self.hass), self.entry.data[CONF_BROWSER_URL], code)
         cached = await self.store.async_load()
-        if isinstance(cached, dict):
-            self.data = cached
+        if valid_snapshot(cached, self.entry.data["child"]):
+            if cached.get("cache_version") == CACHE_VERSION:
+                self.data = cached
+            elif "cache_version" not in cached:
+                self.data = self._upgrade_cache(cached)
         await self.email.async_initialize()
         self._check_health()
         self.entry.async_on_unload(
@@ -68,6 +74,66 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
                 cancel_on_shutdown=True,
             )
         )
+
+    def _upgrade_cache(self, cached):
+        """Recover provider progress from the old overview text, never from its SRP ratio."""
+        observed_at = dt_util.parse_datetime(cached["last_successful_sync"])
+        records = []
+        try:
+            for record in cached["homework"]:
+                summary = record["summary_text"]
+                match = re.search(r"Current homework:\s*(\d+(?:\.\d+)?)%", summary, re.I)
+                reported = float(match[1]) if match else None
+                updated = enrich_record(
+                    {**record, "progress": reported}, record["details"], record.get("tasks"), observed_at
+                )
+                records.append(updated)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        return {**cached, "homework": records, "cache_version": CACHE_VERSION}
+
+    @property
+    def data_status(self):
+        return "fresh" if self.is_fresh else "stale" if self.data else "unavailable"
+
+    @property
+    def snapshot_revision(self):
+        if not self.last_sync:
+            return None
+        # Deadline transitions can change the projection between observations.
+        now = dt_util.utcnow()
+        overdue = sum(
+            record["status"] == "outstanding" and is_overdue(record, self.today, now)
+            for record in self.homework
+        )
+        return f"{self.last_sync.isoformat()}/{overdue}/{self.reader_star_streak['count']}"
+
+    def _start_attempt(self):
+        self.attempt.update(last_attempt=dt_util.utcnow().isoformat(), outcome="checking")
+
+    def _finish_attempt(self, error=None):
+        if error is None:
+            self.attempt.update(outcome="success", consecutive_failures=0, failure_since=None, error=None)
+        else:
+            self.attempt.update(
+                outcome="failed",
+                consecutive_failures=self.attempt["consecutive_failures"] + 1,
+                failure_since=self.attempt.get("failure_since") or self.attempt["last_attempt"],
+                error={
+                    "code": "collection_failed",
+                    "stage": getattr(error, "stage", "snapshot"),
+                    "subject_id": getattr(error, "subject", None),
+                },
+            )
+
+    def _validated_snapshot(self, snapshot):
+        if not valid_snapshot(snapshot, self.entry.data["child"]):
+            raise SparxError("The Sparx snapshot was malformed or belonged to a different child")
+        known = {row["product"] for row in self.homework}
+        observed = {row["product"] for row in snapshot["homework"]}
+        if known - observed:
+            raise SparxError("A previously observed Sparx subject is missing")
+        return merge_star_history({**snapshot, "cache_version": CACHE_VERSION}, self.data)
 
     @property
     def last_sync(self):
@@ -121,9 +187,8 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
     def _set_next_interval(self) -> None:
         now = dt_util.utcnow()
         interval = int(self.entry.options.get(CONF_INTERVAL, DEFAULT_INTERVAL))
-        self.update_interval = max(
-            next_poll_at(now, self.hass.config.time_zone, interval) - now, timedelta(seconds=1)
-        )
+        self.next_sync = next_poll_at(now, self.hass.config.time_zone, interval)
+        self.update_interval = max(self.next_sync - now, timedelta(seconds=1))
 
     @callback
     def _health_tick(self, now) -> None:
@@ -137,14 +202,18 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
 
     async def _async_update_data(self) -> dict:
         async with self.lock:
+            self._start_attempt()
             try:
-                snapshot = await self.client.snapshot(self.entry.data[CONF_PORTAL_URL])
+                snapshot = self._validated_snapshot(
+                    await self.client.snapshot(self.entry.data[CONF_PORTAL_URL])
+                )
+                await self.store.async_save(snapshot)
             except SparxError as err:
+                self._finish_attempt(err)
                 self._check_health()
                 raise UpdateFailed(str(err)) from None
             else:
-                snapshot = merge_star_history(snapshot, self.data)
-                await self.store.async_save(snapshot)
+                self._finish_attempt()
                 self._check_health(snapshot)
                 return snapshot
             finally:
@@ -170,16 +239,23 @@ class SparxCoordinator(DataUpdateCoordinator[dict]):
                 self.hass.config_entries.async_update_entry(self.entry, data=candidate)
                 self.async_update_listeners()
                 return
-            data, client, snapshot = await async_validate_connection(
-                self.hass, dict(self.entry.data), supplied, self.client.code
-            )
+            self._start_attempt()
+            try:
+                data, client, snapshot = await async_validate_connection(
+                    self.hass, dict(self.entry.data), supplied, self.client.code
+                )
+                snapshot = self._validated_snapshot(snapshot)
+                await self.store.async_save(snapshot)
+            except SparxError as err:
+                self._finish_attempt(err)
+                self.async_update_listeners()
+                raise
+            self._finish_attempt()
             self.client = client
             self.hass.config_entries.async_update_entry(self.entry, data=data)
             self._set_next_interval()
-            snapshot = merge_star_history(snapshot, self.data)
             self.async_set_updated_data(snapshot)
             self._check_health(snapshot)
-            await self.store.async_save(snapshot)
 
     async def async_import_email(self, message: str, *, reject_older: bool = False) -> None:
         supplied = {CONF_PORTAL_URL: message}

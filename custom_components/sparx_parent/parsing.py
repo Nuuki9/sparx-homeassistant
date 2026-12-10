@@ -158,16 +158,25 @@ def enrich_record(record: dict, detail: dict, tasks: dict | None, now: datetime)
     """Keep all collected parent-page fields alongside common homework fields."""
     text = detail["text"]
     result = dict(record)
-    result.update(due_fields(text if record["progress"] is not None else "", record["summary_text"], now))
+    reported = record["progress"]
+    explicit = record.get("completion")  # Only a scoped provider observation may set this.
+    empty = bool(re.search(r"\bno (?:current )?homework\b", record["summary_text"], re.I))
+    if explicit in ("complete", "incomplete"):
+        completion, basis = explicit, "provider_status"
+    elif reported is not None:
+        completion, basis = ("complete" if reported >= 100 else "incomplete"), "reported_percent"
+    else:
+        completion, basis = None, None
+    status = {"complete": "complete", "incomplete": "outstanding"}.get(completion)
+    status = status or ("no_current_homework" if empty else "unknown")
+    result.update(due_fields("" if status == "no_current_homework" else text, record["summary_text"], now))
     result.update(
         source="sparx",
-        status=(
-            "no_current_homework"
-            if record["progress"] is None
-            else "complete"
-            if record["progress"] >= 100
-            else "outstanding"
-        ),
+        status=status,
+        completion=completion,
+        completion_basis=basis,
+        reported_percent=reported,
+        display_basis="reported_percent" if reported is not None else None,
         assignment_id=detail.get("assignment_id"),
         previous_completion=previous_completion(record["summary_text"]),
         details={key: value for key, value in detail.items() if key != "assignment_url"},
@@ -176,17 +185,14 @@ def enrich_record(record: dict, detail: dict, tasks: dict | None, now: datetime)
     result["id"] = "sparx:{}:{}".format(
         record["product"], detail.get("assignment_id") or result["due_date"] or "current"
     )
-    points = re.search(r"Completion:\s*([\d,]+)\s*/\s*([\d,]+)\s*SRP", text)
-    if points and record["progress"] is not None:
-        result["reading_points"] = {
-            "earned": int(points[1].replace(",", "")),
-            "target": int(points[2].replace(",", "")),
-        }
-        if record["product"] == "reader" and result["reading_points"]["target"] > 0:
-            result["progress"] = round(
-                result["reading_points"]["earned"] / result["reading_points"]["target"] * 100, 1
-            )
-            result["status"] = "complete" if result["progress"] >= 100 else "outstanding"
+    points = re.search(r"Completion:\s*(\d[\d,]*)\s*/\s*(\d[\d,]*)\s*SRP", text)
+    if points and status != "no_current_homework":
+        earned, target = (int(value.replace(",", "")) for value in points.groups())
+        result["reading_points"] = {"earned": earned, "target": target}
+        if record["product"] == "reader" and reported is not None and reported >= 100 and target:
+            ratio = round(earned / target * 100, 1)
+            if ratio > reported:
+                result.update(progress=ratio, display_basis="srp_ratio")
     result.update(subject_metrics(record["product"], detail))
     if record["product"] == "reader":
         result["stars"] = star_observations(result, now)

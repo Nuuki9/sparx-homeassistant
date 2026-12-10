@@ -15,7 +15,7 @@ def subject_metrics(product: str, detail: dict) -> dict:
     )
     result = {}
     for key, label in fields.items():
-        match = re.search(rf"\b{label}\s*:\s*([\d,]+)", text, re.IGNORECASE)
+        match = re.search(rf"\b{label}\s*:\s*(\d[\d,]*)", text, re.IGNORECASE)
         result[key] = int(match[1].replace(",", "")) if match else None
     if product == "reader":
         # Read the actual status banner, not a homework star or guide link.

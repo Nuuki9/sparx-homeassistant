@@ -15,3 +15,13 @@ import_email:
       selector:
         text:
           multiline: true
+get_snapshot:
+  name: Get homework snapshot
+  description: Return cached homework and coverage for the selected child without refreshing the portal.
+  fields:
+    config_entry_id:
+      name: Sparx integration
+      required: true
+      selector:
+        config_entry:
+          integration: sparx_parent

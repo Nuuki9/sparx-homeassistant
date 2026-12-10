@@ -86,6 +86,38 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(result["progress"], 225)
         self.assertEqual(result["previous_completion"], {"completed": 5, "total": 5})
 
+    def test_reader_display_never_drives_completion(self):
+        cases = (
+            (99, 637, 300, 99, "outstanding", "reported_percent"),
+            (100, 299, 300, 100, "complete", "reported_percent"),
+            (100, 637, 300, 212.3, "complete", "srp_ratio"),
+            (100, 637, 0, 100, "complete", "reported_percent"),
+            (220, 637, 300, 220, "complete", "reported_percent"),
+            (None, 637, 300, None, "unknown", None),
+        )
+        for reported, earned, target, displayed, status, basis in cases:
+            with self.subTest(reported=reported, earned=earned, target=target):
+                record = enrich_record(
+                    {"product": "reader", "progress": reported, "summary_text": "Current homework"},
+                    {"text": f"Due date: 10 Dec 2026\nCompletion: {earned} / {target} SRP"},
+                    None,
+                    datetime(2026, 12, 8, tzinfo=UTC),
+                )
+                self.assertEqual(record["reported_percent"], reported)
+                self.assertEqual(record["progress"], displayed)
+                self.assertEqual(record["status"], status)
+                self.assertEqual(record["display_basis"], basis)
+
+    def test_explicit_completion_overrides_percentage(self):
+        record = enrich_record(
+            {"product": "reader", "progress": 100, "summary_text": "", "completion": "incomplete"},
+            {"text": "Due date: 10 Dec 2026"},
+            None,
+            datetime(2026, 12, 8, tzinfo=UTC),
+        )
+        self.assertEqual(record["status"], "outstanding")
+        self.assertEqual(record["completion_basis"], "provider_status")
+
 
 if __name__ == "__main__":
     unittest.main()

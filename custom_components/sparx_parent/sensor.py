@@ -11,12 +11,14 @@ from homeassistant.const import PERCENTAGE, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from .const import PRODUCTS
 from .coordinator import SparxCoordinator
 from .email_ingestion import EMAIL_STATES
 from .entity import SparxEntity
 from .homework import due_date, in_period
+from .snapshot import SCHEMA_VERSION, book_projection, observed_overdue
 
 
 async def async_setup_entry(
@@ -25,6 +27,8 @@ async def async_setup_entry(
     coordinator = entry.runtime_data
     entities = [
         SparxHomeworkSensor(coordinator),
+        SparxDataStatusSensor(coordinator),
+        SparxObservedOverdueSensor(coordinator),
         SparxLastSyncSensor(coordinator),
         SparxTokenDateSensor(coordinator),
         SparxTokenDaysSensor(coordinator),
@@ -55,6 +59,59 @@ async def async_setup_entry(
         for key in ("total_srp", "star_streak", "current_book", "current_book_progress")
     )
     async_add_entities(entities)
+
+
+class SparxDataStatusSensor(SparxEntity, SensorEntity):
+    _attr_name = "Homework data status"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "homework_data_status")
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def native_value(self):
+        return self.coordinator.data_status
+
+    @property
+    def extra_state_attributes(self):
+        c = self.coordinator
+        return {
+            "data_role": "homework_snapshot",
+            "schema_version": SCHEMA_VERSION,
+            "config_entry_id": c.entry.entry_id,
+            "snapshot_revision": c.snapshot_revision,
+            "last_full_success": c.last_sync.isoformat() if c.last_sync else None,
+            "next_scheduled_sync": c.next_sync.isoformat(),
+            **c.attempt,
+        }
+
+
+class SparxObservedOverdueSensor(SparxEntity, SensorEntity):
+    _attr_name = "Observed overdue homework"
+    _unrecorded_attributes = frozenset({"homework"})
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "observed_overdue")
+
+    @property
+    def records(self):
+        c = self.coordinator
+        return observed_overdue(c.homework, c.today, dt_util.utcnow())
+
+    @property
+    def native_value(self):
+        return len(self.records)
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            "older_catch_up_coverage": "unknown",
+            "homework": [self.coordinator.assignment(record) for record in self.records],
+        }
 
 
 class SparxHomeworkSensor(SparxEntity, SensorEntity):
@@ -259,7 +316,14 @@ class SparxProductSensor(SparxEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        return self.coordinator.assignment(self.record)
+        attributes = self.coordinator.assignment(self.record)
+        if self.key == "progress" and self.product == "reader" and self.record:
+            attributes.update(
+                reported_percent=self.record.get("reported_percent"),
+                display_basis=self.record.get("display_basis"),
+                completion_basis=self.record.get("completion_basis"),
+            )
+        return attributes
 
 
 class SparxRecognitionSensor(SparxEntity, SensorEntity):
@@ -283,7 +347,7 @@ class SparxRecognitionSensor(SparxEntity, SensorEntity):
         self._attr_icon = "mdi:star-circle" if key != "current_book" else "mdi:book-open-page-variant"
         if key in ("total_xp", "total_srp"):
             self._attr_native_unit_of_measurement = "XP" if key == "total_xp" else "SRP"
-            self._attr_state_class = SensorStateClass.TOTAL_INCREASING
+            self._attr_state_class = SensorStateClass.TOTAL
         elif key != "current_book":
             self._attr_state_class = SensorStateClass.MEASUREMENT
         if key == "current_book_progress":
@@ -304,17 +368,20 @@ class SparxRecognitionSensor(SparxEntity, SensorEntity):
         if self.key == "star_streak":
             return self.coordinator.reader_star_streak["count"]
         if self.key.startswith("current_book"):
-            return (self.record.get("current_book") or {}).get(
-                "title" if self.key == "current_book" else "progress"
-            )
+            book = book_projection(self.record.get("current_book")) or {}
+            return book.get("title" if self.key == "current_book" else "progress_percent")
         return self.record.get(self.key)
 
     @property
     def extra_state_attributes(self):
         attributes = {"subject": PRODUCTS[self.product]}
         if self.key == "current_book":
-            book = self.record.get("current_book") or {}
-            attributes.update(author=book.get("author"), description=book.get("description"))
+            book = book_projection(self.record.get("current_book")) or {}
+            attributes.update(
+                author=book.get("author"),
+                description=book.get("description"),
+                progress_percent=book.get("progress_percent"),
+            )
         elif self.key == "current_book_progress":
             attributes["book"] = (self.record.get("current_book") or {}).get("title")
         elif self.key == "star_streak":

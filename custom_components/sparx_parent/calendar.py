@@ -9,6 +9,7 @@ from homeassistant.util import dt as dt_util
 from .const import PRODUCTS
 from .entity import SparxEntity
 from .homework import due_date
+from .snapshot import safe_text
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -30,7 +31,13 @@ class SparxHomeworkCalendar(SparxEntity, CalendarEntity):
             if day is None:
                 continue
             product = PRODUCTS[record["product"]]
-            description = f"Progress {record.get('progress', 0)}%\nDeadline {record.get('due_at') or record.get('due_date')}\n\n{record.get('details', {}).get('text', '')}"
+            details = self.coordinator.assignment(record)["assignment"]
+            instructions = safe_text(details.get("text")) or ""
+            description = f"Progress {record['progress']}%\nDeadline {record.get('due_at') or day}"
+            if points := details.get("reading_points"):
+                description += f"\nReading points: {points['earned']} / {points['target']} SRP"
+            if instructions:
+                description += f"\n\n{instructions}"
             events.append(
                 CalendarEvent(
                     start=day,

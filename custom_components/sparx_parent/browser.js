@@ -21,14 +21,13 @@ module.exports = async ({page, context}) => {
           /no (current )?homework/i.test(a.innerText));
       }
       if (mode === "reader") {
-        return /Total SRP:\s*[\d,]+/.test(text) && !document.querySelector('[aria-label="Loading"]') &&
-          (noHomework || (/Due date:\s*(?:\d{1,2}\s+[A-Za-z]+|[A-Za-z]+\s+\d{1,2})/.test(text) && /Completion:\s*[\d,]+\s*\/\s*[\d,]+\s*SRP/.test(text)));
+        return !document.querySelector('[aria-label="Loading"]') &&
+          (noHomework || (/Due date:\s*(?:\d{1,2}\s+[A-Za-z]+|[A-Za-z]+\s+\d{1,2})/.test(text)));
       }
       if (mode === "assignment") {
         return /Due:/.test(text) && /\d+%/.test(text);
       }
-      return /Total XP:\s*[\d,]+/.test(text) && /XP Level:\s*\d+/.test(text) &&
-        (noHomework || /Current Homework[\s\S]*Due:[\s\S]*\d+%/.test(text));
+      return (noHomework || /Current Homework[\s\S]*Due:[\s\S]*\d+%/.test(text));
     }, {timeout: 9000}, context.mode).then(() => true).catch(() => false),
     deadline(false, 9500)
   ]);
@@ -51,8 +50,17 @@ module.exports = async ({page, context}) => {
           });
         return {child: document.querySelector("h2")?.innerText || "Student", records};
       }
-      const current = Array.from(document.querySelectorAll("a[href]"))
-        .find(a => /^\/v1\/(maths|science)\/[^/]+$/.test(new URL(a.href).pathname));
+      const assignmentLinks = new Map();
+      if (mode === "maths" || mode === "science") {
+        for (const link of document.querySelectorAll("a[href]")) {
+          const path = new URL(link.href).pathname;
+          if (path.startsWith(`/v1/${mode}/`) && path.split("/").length === 4) {
+            assignmentLinks.set(path, link);
+          }
+        }
+      }
+      // If several links are visible, their roles need verified portal markup.
+      const current = assignmentLinks.size === 1 ? assignmentLinks.values().next().value : null;
       const assignment = current ? new URL(current.href) : null;
       const books = mode === "reader" ? Array.from(document.querySelectorAll("h3")).map(heading => {
         const metadata = heading.parentElement.parentElement;

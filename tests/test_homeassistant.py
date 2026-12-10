@@ -136,6 +136,122 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         }
         return await self.hass.config_entries.options.async_configure(flow_id, grouped)
 
+    async def snapshot_for(self, entry):
+        return await self.hass.services.async_call(
+            DOMAIN,
+            "get_snapshot",
+            {"config_entry_id": entry.entry_id},
+            blocking=True,
+            return_response=True,
+        )
+
+    async def test_snapshot_is_child_scoped_and_matches_status_and_progress(self):
+        first = await self.configure()
+        self.portal_child = "Another Example"
+        flow = await self.hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+        result = await self.hass.config_entries.flow.async_configure(
+            flow["flow_id"], {"browser_url": "http://browser:3000", "portal_url": self.link("other-token")}
+        )
+        await self.hass.async_block_till_done()
+        second = result["result"]
+        first_status = next(
+            state
+            for state in self.hass.states.async_all("sensor")
+            if state.attributes.get("config_entry_id") == first.entry_id
+        )
+        registry = entity_registry.async_get(self.hass)
+        registry.async_update_entity(first_status.entity_id, new_entity_id="sensor.renamed_sparx_status")
+        read_count = len(self.read_calls)
+        snapshot = await self.snapshot_for(first)
+        other = await self.snapshot_for(second)
+        self.assertEqual(len(self.read_calls), read_count)
+        self.assertEqual(snapshot["child"], "Example Student")
+        self.assertEqual(other["child"], "Another Example")
+        self.assertNotIn("initial-token", str(snapshot))
+        reader = next(s for s in snapshot["subjects"] if s["subject_id"] == "reader")
+        self.assertEqual(reader["coverage"]["older_catch_up"], "unknown")
+        self.assertEqual(reader["observed_overdue_count"], 0)
+        self.assertEqual(reader["assignments"][0]["reported_percent"], 100)
+        self.assertEqual(reader["assignments"][0]["display_percent"], 225)
+        self.assertEqual(reader["assignments"][0]["status"], "complete")
+        self.assertEqual(reader["assignments"][0]["identity_basis"], "due_date")
+        self.assertEqual(reader["current_book"]["progress_percent"], 35)
+        status = self.hass.states.get("sensor.renamed_sparx_status")
+        self.assertEqual(status.attributes["snapshot_revision"], snapshot["snapshot_revision"])
+
+    async def test_failed_and_malformed_refresh_keep_last_good_snapshot(self):
+        from custom_components.sparx_parent.diagnostics import async_get_config_entry_diagnostics
+
+        entry = await self.configure()
+        coordinator = entry.runtime_data
+        initial = await self.snapshot_for(entry)
+        with patch.object(coordinator.client, "snapshot", AsyncMock(return_value={"homework": []})):
+            await coordinator.async_refresh()
+        self.portal_child = "Mismatched Child"
+        await coordinator.async_refresh()
+        after = await self.snapshot_for(entry)
+        self.assertEqual(after, initial)
+        self.assertEqual(coordinator.attempt["consecutive_failures"], 2)
+        self.assertEqual(coordinator.attempt["outcome"], "failed")
+        diagnostic = await async_get_config_entry_diagnostics(self.hass, entry)
+        for value in ("initial-token", "Example Student", "Example Book", "browser:3000"):
+            self.assertNotIn(value, str(diagnostic))
+        self.assertEqual(diagnostic["last_full_success"], initial["observed_at"])
+        self.portal_child = "Example Student"
+        await coordinator.async_refresh()
+        updated = await self.snapshot_for(entry)
+        self.assertEqual(updated["data_status"], "fresh")
+        self.assertNotEqual(updated["snapshot_revision"], initial["snapshot_revision"])
+        self.assertEqual(coordinator.attempt["consecutive_failures"], 0)
+
+    async def test_legacy_cache_uses_the_original_observation_after_failed_startup_refresh(self):
+        entry = await self.configure()
+        coordinator = entry.runtime_data
+        old = deepcopy(coordinator.data)
+        old.pop("cache_version")
+        row = old["homework"][0]
+        row.update(progress=99.7, status="outstanding")
+        row["details"]["text"] = "Total SRP: 12,345\nDue date: 10 Dec 2026\nCompletion: 299 / 300 SRP"
+        await coordinator.store.async_save(old)
+        self.read_should_fail = True
+        self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))
+        snapshot = await self.snapshot_for(entry)
+        reader = next(s for s in snapshot["subjects"] if s["subject_id"] == "reader")
+        assignment = reader["assignments"][0]
+        self.assertEqual(snapshot["observed_at"], old["last_successful_sync"])
+        self.assertEqual(assignment["status"], "complete")
+        self.assertEqual(assignment["display_percent"], 100)
+        self.assertEqual(entry.runtime_data.attempt["outcome"], "failed")
+
+    async def test_srp_sensor_accepts_a_downward_correction(self):
+        entry = await self.configure()
+        coordinator = entry.runtime_data
+        sensor = next(s for s in self.hass.states.async_all("sensor") if s.name.endswith("Total SRP"))
+        self.assertEqual(sensor.state, "12345")
+        coordinator.homework[0]["total_srp"] = 9000
+        coordinator.async_update_listeners()
+        corrected = self.hass.states.get(sensor.entity_id)
+        self.assertEqual(corrected.state, "9000")
+        self.assertEqual(corrected.attributes["state_class"], "total")
+        self.assertNotIn("last_reset", corrected.attributes)
+        reader = next(s for s in (await self.snapshot_for(entry))["subjects"] if s["subject_id"] == "reader")
+        self.assertEqual(reader["recognition"]["total_srp"], 9000)
+
+    async def test_snapshot_marks_observed_overdue_and_preserves_stale_timestamp(self):
+        entry = await self.configure()
+        coordinator = entry.runtime_data
+        row = coordinator.homework[0]
+        row.update(status="outstanding", completion="incomplete", due_date="2020-01-01", due_at=None)
+        coordinator.data["last_successful_sync"] = (dt_util.utcnow() - timedelta(hours=25)).isoformat()
+        coordinator._health_tick(dt_util.utcnow())
+        snapshot = await self.snapshot_for(entry)
+        reader = next(s for s in snapshot["subjects"] if s["subject_id"] == "reader")
+        self.assertEqual(snapshot["data_status"], "stale")
+        self.assertEqual(snapshot["observed_at"], coordinator.data["last_successful_sync"])
+        self.assertEqual(reader["observed_overdue_count"], 1)
+        self.assertEqual(reader["assignments"][0]["status"], "overdue")
+        self.assertEqual(reader["coverage"]["older_catch_up"], "unknown")
+
     async def test_setup_and_data_entities(self):
         entry = await self.configure()
         self.assertTrue(entry.runtime_data.last_update_success)
@@ -269,6 +385,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
                     "Last email imported",
                     "Latest Sparx email",
                     "Sparx email age",
+                    "Homework data status",
                 )
             ):
                 self.assertEqual(state.state, "unavailable")
@@ -632,8 +749,9 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(entity=suffix):
                 self.assertEqual(sensor(suffix).state, expected)
         self.assertEqual(sensor("Reader - Current Book").attributes["author"], "Example Author")
+        self.assertEqual(sensor("Reader - Current Book").attributes["progress_percent"], 35)
         self.assertEqual(sensor("Reader - Current Book").attributes["description"], "An example summary.")
-        self.assertEqual(sensor("Maths - Total XP").attributes["state_class"], "total_increasing")
+        self.assertEqual(sensor("Maths - Total XP").attributes["state_class"], "total")
         self.assertEqual(sensor("Reader progress").attributes["state_class"], "measurement")
         self.assertNotIn("assignment", sensor("Reader - Total SRP").attributes)
         gold = next(

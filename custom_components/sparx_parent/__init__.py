@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
@@ -15,6 +15,7 @@ from homeassistant.helpers import issue_registry as ir
 from .const import CONF_EMAIL_TOKEN_HASH, CONF_VALID_FROM, DOMAIN
 from .coordinator import SparxCoordinator
 from .parsing import SparxError
+from .snapshot import export_snapshot
 
 PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.CALENDAR, Platform.BUTTON]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -40,6 +41,20 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
                 vol.Required("message"): cv.string,
             }
         ),
+    )
+
+    async def get_snapshot(call: ServiceCall) -> dict:
+        entry = hass.config_entries.async_get_entry(call.data["config_entry_id"])
+        if entry is None or entry.domain != DOMAIN or entry.state is not ConfigEntryState.LOADED:
+            raise ServiceValidationError("Select a loaded Sparx Parent integration")
+        return export_snapshot(entry.runtime_data)
+
+    hass.services.async_register(
+        DOMAIN,
+        "get_snapshot",
+        get_snapshot,
+        schema=vol.Schema({vol.Required("config_entry_id"): cv.string}),
+        supports_response=SupportsResponse.ONLY,
     )
     return True
 

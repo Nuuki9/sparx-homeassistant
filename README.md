@@ -84,11 +84,13 @@ One device is created for the child, with these entities:
 | Sensor | Data |
 | --- | --- |
 | Homework outstanding | Integer count within the look-ahead, excluding completed and overdue work. `homework` contains just the matching assignments. |
-| Maths / Reader / Science progress | Maths and Science use the percentage on the parent overview. Reader uses earned SRP divided by assigned SRP and can exceed 100%. Attributes describe only the current assignment for that subject. |
+| Maths / Reader / Science progress | Maths and Science use the percentage on the parent overview. Reader uses Sparx’s percentage below 100%, and can show the SRP ratio above it once Sparx reports at least 100%. Attributes describe only the current assignment for that subject. |
 | Maths / Reader / Science due | Current assignment's deadline, including completed and overdue assignments. Uses a timestamp when the due time is known, otherwise a date. Unknown only when no deadline is available. Attributes describe that subject's current assignment. |
 | Maths / Reader / Science homework outstanding | Binary sensors, on when that subject has outstanding work within the look-ahead, excluding overdue work. Attributes describe that subject's current assignment even when the flag is off. |
 | Homework due today / tomorrow / this week | Integer counts of outstanding work due in the period, excluding overdue work and without look-ahead filtering. This week runs Monday through Sunday. `homework` contains just the matching assignments. |
 | Outstanding homework calendar | All-day events on the due dates of outstanding items with known dates, without look-ahead filtering. Completed and overdue homework is removed. The exact deadline is retained in each event description. |
+| Homework data status | Freshness, snapshot revision and sync diagnostics. |
+| Observed overdue homework | Count and details of visible overdue assignments. Older catch-up coverage is unknown. |
 | Last successful sync | The last time the complete snapshot was retrieved successfully. |
 | Token valid from | Diagnostic date derived from the original Sparx email, displayed in Home Assistant's timezone. Unknown for manual links without a known original email date. |
 | Token valid for | Diagnostic countdown in days, assuming the documented 21-day lifetime. Unknown when the original date is unknown. |
@@ -102,7 +104,7 @@ One device is created for the child, with these entities:
 | Reader - Total SRP | Cumulative Sparx Reading Points, with long-term statistics enabled. |
 | Reader - Gold Reader | Binary sensor based on the portal's actual Gold Reader status banner, independently of homework stars. |
 | Reader - Star Streak | Consecutive starred assignments, seeded from the visible history and retained across refreshes, restarts and replacement links. |
-| Reader - Current Book | The first, most recently read book shown by the portal. Title as the state; author and description as attributes. If the latest book is finished, it remains shown until another book appears first. |
+| Reader - Current Book | The first, most recently read book shown by the portal. Title as the state, with author, description and `progress_percent` attributes. If the latest book is finished, it remains shown until another book appears first. |
 | Reader - Current Book progress | That book's completion percentage, separate from weekly SRP homework progress. |
 
 A **Sync now** button requests an immediate homework refresh. **Check emails now**
@@ -125,10 +127,13 @@ full page snapshots are omitted from these attributes.
 The collected snapshot preserves the current assignment records internally,
 including completed work, subject-page text and previous completion totals.
 A collected incomplete assignment past its deadline is exposed with `assignment.status`
-of `overdue`, separately from `outstanding`. Reader progress is calculated from
-earned versus assigned SRP (for example, 450 / 200 = 225%), while
-`assignment.reading_points` preserves both values. A zero SRP target has no defined
-percentage, so the integration keeps the portal's percentage in that case.
+of `overdue`, separately from `outstanding`. Completion uses a scoped provider
+status if one is collected, or Sparx’s reported percentage (100% or higher is
+complete). For Reader, the display uses the higher of reported progress and
+the SRP ratio only when reported progress reaches 100% and the SRP target is
+positive. For example, reported 100% with 637/300 SRP displays 212.3%, while
+reported 99% displays 99%. SRP values and the display basis are exposed
+separately. Missing progress is unknown unless Sparx confirms no current homework.
 Task details remain text rather than a common per-task schema. The integration
 does not infer task titles or other information absent from the parent view.
 
@@ -191,6 +196,96 @@ Large homework attributes are excluded from recorder history. Their current valu
 is available to templates and automations. The integration keeps the latest
 full snapshot, rather than an archive of every weekly homework. The small dated
 star results are retained separately within the cache to maintain the Star Streak.
+
+## Family Hub snapshot (schema 1)
+
+Call `sparx_parent.get_snapshot` with the child's `config_entry_id` and
+request a response. The action reads the cached observation without contacting
+Sparx. For example, a Home Assistant script can use:
+
+```yaml
+action: sparx_parent.get_snapshot
+data:
+  config_entry_id: YOUR_SPARX_CONFIG_ENTRY_ID
+response_variable: sparx_snapshot
+```
+
+Discover the **Homework data status** sensor on the child's integration device
+using its `data_role: homework_snapshot` attribute. The action target is the
+sensor's `config_entry_id`, independent of its name or entity ID. Observe both
+its state and `snapshot_revision` attribute. Revisions are opaque and change
+on new successful observations and relevant local deadline transitions.
+A failed attempt leaves the cached observation and revision intact. A stale
+response retains the original `observed_at` and reports `data_status: stale`.
+Consumers should keep stale observations out of fresh homework decisions.
+
+A shortened example (fields unrelated to this assignment are omitted):
+
+```json
+{
+  "schema_version": 1,
+  "source": "sparx",
+  "config_entry_id": "example-entry",
+  "child": "Example Student",
+  "snapshot_revision": "2026-12-10T16:00:00+00:00/0/1",
+  "observed_at": "2026-12-10T16:00:00+00:00",
+  "data_status": "fresh",
+  "subjects": [{
+    "subject_id": "reader",
+    "subject_name": "Reader",
+    "data_status": "fresh",
+    "coverage": {"current": "observed", "older_catch_up": "unknown"},
+    "observed_overdue_count": 0,
+    "assignments": [{
+      "assignment_id": "reader:2026-12-11",
+      "native_assignment_id": null,
+      "identity_basis": "due_date",
+      "identity_confidence": "low",
+      "role": "current",
+      "status": "complete",
+      "completion": "complete",
+      "completion_basis": "reported_percent",
+      "due_date": "2026-12-11",
+      "due_at": null,
+      "due_timezone": "Europe/London",
+      "due_precision": "date",
+      "reported_percent": 100,
+      "display_percent": 212.3,
+      "display_basis": "srp_ratio",
+      "reading_points": {"earned": 637, "target": 300}
+    }]
+  }]
+}
+```
+
+Match native assignment IDs within the entry and subject. A due-date reference
+is provisional and can change with a deadline edit. A null ID supplies no
+durable identity. Disappearance or rollover never establishes completion.
+Current coverage is `observed`, `no_current_homework`, or `unknown`.
+An empty assignment list is confirmed empty only with explicit
+`no_current_homework` for that scope. A missing subject is unknown. Observed
+overdue counts refer only to known incomplete assignments whose visible
+deadline has passed. Zero observed overdue work is compatible with unknown older
+catch-up coverage for Maths, Reader and Science.
+
+Recognition and book observations have their own fields. The export includes
+up to six visible dated star results and ten visible book records, where available.
+It omits full portal text and credential URLs. Missing optional metrics do not
+prevent homework publication. A failed required read preserves the previous
+snapshot and its timestamp, including if a previously observed subject disappears.
+The status sensor shows the last attempt, last full success, failure streak and
+next scheduled sync. **Download diagnostics** supplies a sanitised report for
+troubleshooting.
+
+### Updating from 0.5.0
+
+Existing entities retain their IDs. Reader homework progress can display a
+different value when Sparx reports under 100% or the SRP ratio is lower than
+Sparx's reported percentage. The Current Book entity gains a progress attribute
+and its numeric companion remains available. Reader SRP and Maths/Science XP
+use the `total` state class so downward corrections reduce the recorded sum.
+Existing statistics are retained. Any sums affected by the old reset handling
+remain as recorded and can be corrected in Home Assistant if needed.
 
 ## Automatic email ingestion
 
@@ -368,9 +463,9 @@ and verify that completing it removes it from the overdue results. Add synthetic
 regression examples for both overdue and cleared states. Check Science separately
 before treating its catch-up support as present or absent.
 
-Upcoming/outstanding trackers continue to exclude overdue work. There are no
-placeholder overdue entities in this version; a zero overdue count must only be
-reported once the relevant portal data can actually be read and understood.
+Upcoming/outstanding trackers continue to exclude overdue work. The observed
+overdue sensor and snapshot cover visible assignments. A complete count of
+older catch-up work requires representative portal observations.
 
 ## License
 
